@@ -8,6 +8,7 @@ Worker de Cloudflare. Tres responsabilidades: almacenamiento (D1), Enable Bankin
 |---|---|---|---|
 | `DB` | Binding D1 | Para sincronizar | Base de datos del almacenamiento |
 | `PROXY_TOKEN` | Secret | Sí | Autoriza las llamadas; también deriva la clave de almacenamiento |
+| `IA_MODELO_CASA` | Text | No | Modelo que usan las personas invitadas con tu IA (si no, el que elijan) |
 | `PROXY_TOKEN_ANTERIOR` | Secret | No | Solo al cambiar `PROXY_TOKEN`: traslada tus datos de la contraseña de antes a la nueva |
 | `ALLOW_ORIGIN` | Text | Sí | Orígenes permitidos (CORS). Admite lista separada por comas |
 | `EB_APP_ID` | Text/Secret | Para el banco | Application ID de Enable Banking |
@@ -55,6 +56,8 @@ Aquí solo se guarda el hash de la contraseña de cada persona. Su espacio es `m
 **Cambiar `PROXY_TOKEN` sin perder datos**: tus datos van ligados al resumen de la contraseña. Pon la de antes en el secreto `PROXY_TOKEN_ANTERIOR` y la nueva en `PROXY_TOKEN`: la primera vez que entras con la nueva se trasladan tu copia, su historial, tu bandeja, los precios que sigues y tus conexiones bancarias. La de antes deja de abrir nada; luego puedes borrar `PROXY_TOKEN_ANTERIOR`.
 
 **Invitaciones**: caducan si nadie las abre en 72 horas.
+
+**IA compartida**: el dueño puede dejar su IA (la de `UPSTREAM_KEY`) a una persona de casa, con un tope de consultas al mes (`PATCH /miembros?id= {ia, iaTope}`). `GET /miembros` enseña lo que lleva gastado cada una este mes (peticiones y coste, si el proveedor lo da; con OpenRouter, sí) y lo del dueño. Con `IA_MODELO_CASA` el dueño fija el modelo que usan las invitadas.
 
 Las tablas se crean con `CREATE TABLE IF NOT EXISTS` en cada petición: desplegar no exige migraciones.
 

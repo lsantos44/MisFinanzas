@@ -53,7 +53,7 @@ test("la invitada no gestiona personas ni usa la IA del dueño", async () => {
   const { token } = await (await pide(env, "/miembros", { token: DUENO, method: "POST", body: { nombre: "Ana" } })).json();
   assert.equal((await pide(env, "/miembros", { token })).status, 403);
   assert.equal((await pide(env, "/miembros", { token, method: "POST", body: { nombre: "Otra" } })).status, 403);
-  assert.equal((await pide(env, "/v1/chat/completions", { token, method: "POST", body: {} })).status, 401);
+  assert.equal((await pide(env, "/v1/chat/completions", { token, method: "POST", body: {} })).status, 403); // sin permiso del dueño
   const st = await (await pide(env, "/store/status", { token })).json();
   assert.equal(st.rol, "miembro");
 });
@@ -156,4 +156,26 @@ test("el banco solo se puede empezar con un código registrado por la app, una s
   assert.equal((await pide(env, "/bank/inicio", { token: DUENO, method: "POST", body: { nonce: "codigo-de-la-app-1234567" } })).status, 200);
   assert.notEqual((await pide(env, "/bank/auth?aspsp=Banco&country=ES&nonce=codigo-de-la-app-1234567")).status, 403); // sigue hacia el banco
   assert.equal((await pide(env, "/bank/auth?aspsp=Banco&country=ES&nonce=codigo-de-la-app-1234567")).status, 403); // segunda vez, no
+});
+
+test("IA compartida: solo si el dueño lo permite, con tope al mes y gasto a la vista", async () => {
+  const env = { ...entorno(), UPSTREAM_BASE: "https://ia.test/api/v1" };
+  const fetchReal = globalThis.fetch;
+  globalThis.fetch = async (u, init) => (String(u).startsWith("https://ia.test/") ? new Response(JSON.stringify({ choices: [{ message: { content: "hola" } }], usage: { cost: 0.01 } }), { status: 200, headers: { "Content-Type": "application/json" } }) : fetchReal(u, init));
+  try {
+    const { token, id } = await (await pide(env, "/miembros", { token: DUENO, method: "POST", body: { nombre: "Ana" } })).json();
+    const preguntar = () => pide(env, "/v1/chat/completions", { token, method: "POST", body: { model: "x", messages: [] } });
+    assert.equal((await preguntar()).status, 403);
+    assert.equal((await pide(env, "/miembros?id=" + id, { token, method: "PATCH", body: { ia: true } })).status, 403); // ella no puede dárselo
+    assert.equal((await pide(env, "/miembros?id=" + id, { token: DUENO, method: "PATCH", body: { ia: true, iaTope: 10 } })).status, 200);
+    for (let i = 0; i < 10; i++) assert.equal((await preguntar()).status, 200);
+    assert.equal((await preguntar()).status, 429);
+    const lista = await (await pide(env, "/miembros", { token: DUENO })).json();
+    assert.equal(lista.miembros[0].iaUso.n, 10);
+    assert.ok(Math.abs(lista.miembros[0].iaUso.coste - 0.1) < 1e-9);
+    assert.equal(lista.iaServidor, true);
+    // El dueño sigue pudiendo y su gasto se ve aparte.
+    assert.equal((await pide(env, "/v1/chat/completions", { token: DUENO, method: "POST", body: { model: "x", messages: [] } })).status, 200);
+    assert.equal((await (await pide(env, "/miembros", { token: DUENO })).json()).usoDueno.n, 1);
+  } finally { globalThis.fetch = fetchReal; }
 });

@@ -94,6 +94,13 @@ function escapeHtml(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&am
    El dueño conserva el espacio de siempre (nada que migrar). */
 async function miembrosInit(db) {
   await db.prepare("CREATE TABLE IF NOT EXISTS miembros (id TEXT PRIMARY KEY, nombre TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, creado INTEGER NOT NULL, usado INTEGER)").run();
+  // Columnas añadidas después: la IA compartida (permiso y tope de peticiones al mes).
+  for (const col of ["ia INTEGER NOT NULL DEFAULT 0", "ia_tope INTEGER"]) { try { await db.prepare(`ALTER TABLE miembros ADD COLUMN ${col}`).run(); } catch { /* ya está */ } }
+}
+/* Uso de la IA del dueño por cada persona, por mes: peticiones y coste (si el proveedor lo da). */
+const mesActual = () => new Date().toISOString().slice(0, 7);
+async function iaUsoInit(db) {
+  await db.prepare("CREATE TABLE IF NOT EXISTS ia_uso (k TEXT NOT NULL, mes TEXT NOT NULL, n INTEGER NOT NULL, coste REAL NOT NULL DEFAULT 0, PRIMARY KEY (k, mes))").run();
 }
 const hexDe = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 async function hashToken(t) { return hexDe(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("miembro:" + t))); }
@@ -642,9 +649,9 @@ async function handleBank(request, env, url) {
    ============================================================ */
 // D1 no admite filas de más de ~2 MB: por encima, el guardado fallaba con un 500 genérico.
 const STORE_MAX_BYTES = 1900000;
-const BACKEND_VERSION = "2026-12-03";
+const BACKEND_VERSION = "2026-12-04";
 // Capacidades que la app comprueba para avisar de que conviene actualizar el servidor.
-const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros", "banco-por-persona", "freno-contrasenas", "banco-inicio", "cambio-contrasena", "invitacion-caduca"];
+const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros", "banco-por-persona", "freno-contrasenas", "banco-inicio", "cambio-contrasena", "invitacion-caduca", "ia-compartida"];
 const STORE_HISTORY = 10;                // versiones recientes que se conservan siempre
 const STORE_HISTORY_DAYS = 30;           // y, además, la última de cada día durante este tiempo
 
@@ -942,8 +949,20 @@ async function handleAI(request, env) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
   if (request.method !== "POST") return new Response("Solo POST", { status: 405, headers: cors });
   if (list.length && origin && !okOrigin) return new Response("Origen no permitido", { status: 403, headers: cors });
-  // La IA del servidor gasta el crédito del dueño: solo para él.
-  if ((await bloqueada(request, env)) || !(await esDueno(request, env))) { await anotarFallo(request, env); return new Response("No autorizado", { status: 401, headers: cors }); }
+  // La IA del servidor gasta el crédito del dueño: para él y para quien él deje, con su tope.
+  const yo = await quien(request, env);
+  if (!yo) return new Response("No autorizado", { status: 401, headers: cors });
+  let socio = null;
+  if (yo.rol === "miembro") {
+    const m = env.DB && await env.DB.prepare("SELECT ia, ia_tope FROM miembros WHERE id = ?").bind(yo.id).first();
+    if (!m || !m.ia) return new Response(JSON.stringify({ error: { message: "Quien te invitó no te ha dejado usar su IA. Puedes poner tu propia clave en Ajustes → IA." } }), { status: 403, headers: { ...cors, "Content-Type": "application/json" } });
+    await iaUsoInit(env.DB);
+    const u = await env.DB.prepare("SELECT n FROM ia_uso WHERE k = ? AND mes = ?").bind(yo.k, mesActual()).first();
+    const tope = m.ia_tope || 300;
+    if (u && u.n >= tope) return new Response(JSON.stringify({ error: { message: `Has usado las ${tope} consultas de IA de este mes que te deja quien te invitó. Se renuevan el día 1.` } }), { status: 429, headers: { ...cors, "Content-Type": "application/json" } });
+    socio = yo;
+  }
+  if (!env.UPSTREAM_KEY) return new Response(JSON.stringify({ error: { message: "El servidor no tiene clave de IA (secreto UPSTREAM_KEY)." } }), { status: 503, headers: { ...cors, "Content-Type": "application/json" } });
   const base = (env.UPSTREAM_BASE || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
   const path = new URL(request.url).pathname.replace(/^\/v1(?=\/)/, "");
   // Solo lo que usa la app, y con tope de respuesta: con el token se podía llamar a cualquier
@@ -952,6 +971,10 @@ async function handleAI(request, env) {
   let peticion;
   try { peticion = JSON.parse(await request.text()); } catch { return new Response(JSON.stringify({ error: { message: "JSON no válido" } }), { status: 400, headers: { ...cors, "Content-Type": "application/json" } }); }
   for (const campo of ["max_tokens", "max_completion_tokens"]) if (typeof peticion[campo] !== "number" || peticion[campo] > AI_MAX_TOKENS) peticion[campo] = AI_MAX_TOKENS;
+  // OpenRouter devuelve el coste de cada respuesta si se le pide: así se puede enseñar el gasto.
+  if (/openrouter\.ai/.test(base)) peticion.usage = { ...(peticion.usage || {}), include: true };
+  // A una invitada, el modelo lo elige el dueño si quiere (IA_MODELO_CASA): paga él.
+  if (socio && env.IA_MODELO_CASA) peticion.model = env.IA_MODELO_CASA;
   delete peticion.max_completion_tokens;
   let upstream;
   try {
@@ -964,6 +987,15 @@ async function handleAI(request, env) {
     return new Response(JSON.stringify({ error: { message: "El proxy no pudo contactar con el proveedor: " + e.message } }), { status: 502, headers: { ...cors, "Content-Type": "application/json" } });
   }
   const body = await upstream.text();
+  // Lo que gasta cada uno, para enseñárselo al dueño (y para el tope de las invitadas).
+  if (env.DB && upstream.ok) {
+    try {
+      let coste = 0;
+      try { const c = JSON.parse(body)?.usage?.cost; if (typeof c === "number" && isFinite(c)) coste = c; } catch { /* respuesta sin uso */ }
+      await iaUsoInit(env.DB);
+      await env.DB.prepare("INSERT INTO ia_uso (k, mes, n, coste) VALUES (?, ?, 1, ?) ON CONFLICT(k, mes) DO UPDATE SET n = n + 1, coste = coste + excluded.coste").bind((socio || yo).k, mesActual(), coste).run();
+    } catch { /* contar no debe romper la respuesta */ }
+  }
   return new Response(body, { status: upstream.status, headers: { ...cors, "Content-Type": upstream.headers.get("Content-Type") || "application/json" } });
 }
 
@@ -1122,7 +1154,7 @@ async function resolverCotizacion({ isin, nombre, tipo, ticker = "", bolsa = "" 
    aleatoria que se devuelve UNA vez (aquí solo se guarda su hash). Quitar a alguien borra todo lo
    suyo de este servidor: copia, historial, bandeja, registro y precios que seguía. */
 async function handleMiembros(request, env, url) {
-  const cors = corsFor(request, env, "GET, POST, DELETE, OPTIONS");
+  const cors = corsFor(request, env, "GET, POST, PATCH, DELETE, OPTIONS");
   const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { ...cors, "Content-Type": "application/json; charset=utf-8" } });
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
   const yo = await quien(request, env);
@@ -1141,8 +1173,11 @@ async function handleMiembros(request, env, url) {
   }
   if (yo.rol !== "dueno") return json({ error: "Solo quien instaló el servidor puede gestionar las personas." }, 403);
   if (request.method === "GET") {
-    const rs = await db.prepare("SELECT id, nombre, creado, usado FROM miembros ORDER BY creado").all();
-    return json({ miembros: (rs.results || []).map((x) => ({ ...x, caducada: x.usado == null && Date.now() - x.creado > INVITACION_MS })) });
+    const rs = await db.prepare("SELECT id, nombre, creado, usado, ia, ia_tope FROM miembros ORDER BY creado").all();
+    await iaUsoInit(db);
+    const uso = await db.prepare("SELECT k, n, coste FROM ia_uso WHERE mes = ?").bind(mesActual()).all();
+    const usoDe = Object.fromEntries((uso.results || []).map((u) => [u.k, u]));
+    return json({ iaServidor: !!env.UPSTREAM_KEY, usoDueno: usoDe[yo.k] || null, miembros: (rs.results || []).map((x) => ({ id: x.id, nombre: x.nombre, creado: x.creado, usado: x.usado, caducada: x.usado == null && Date.now() - x.creado > INVITACION_MS, ia: !!x.ia, iaTope: x.ia_tope || 300, iaUso: usoDe["m-" + x.id] || { n: 0, coste: 0 } })) });
   }
   if (request.method === "POST") {
     const body = await request.json().catch(() => ({}));
@@ -1155,13 +1190,23 @@ async function handleMiembros(request, env, url) {
     await db.prepare("INSERT INTO miembros (id, nombre, token_hash, creado) VALUES (?, ?, ?, ?)").bind(id, nombre, await hashToken(token), Date.now()).run();
     return json({ id, nombre, token });
   }
+  // Dejar (o no) tu IA a una persona, con su tope de consultas al mes.
+  if (request.method === "PATCH") {
+    const id = String(url.searchParams.get("id") || "");
+    if (!/^[0-9a-f]{16}$/.test(id)) return json({ error: "Falta la persona." }, 400);
+    const body = await request.json().catch(() => ({}));
+    const tope = Math.max(10, Math.min(5000, Math.round(Number(body.iaTope) || 300)));
+    await db.prepare("UPDATE miembros SET ia = ?, ia_tope = ? WHERE id = ?").bind(body.ia ? 1 : 0, tope, id).run();
+    return json({ ok: true });
+  }
   if (request.method === "DELETE") {
     const id = String(url.searchParams.get("id") || "");
     if (!/^[0-9a-f]{16}$/.test(id)) return json({ error: "Falta la persona." }, 400);
     const k = "m-" + id;
-    await storeInit(db); await inboxInit(db); await preciosInit(db);
+    await storeInit(db); await inboxInit(db); await preciosInit(db); await iaUsoInit(db);
     await db.batch([
       db.prepare("DELETE FROM miembros WHERE id = ?").bind(id),
+      db.prepare("DELETE FROM ia_uso WHERE k = ?").bind(k),
       db.prepare("DELETE FROM store WHERE k = ?").bind(k),
       db.prepare("DELETE FROM store_history WHERE k = ?").bind(k),
       db.prepare("DELETE FROM inbox WHERE k = ?").bind(k),
