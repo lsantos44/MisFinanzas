@@ -42,7 +42,7 @@ Quien tiene `PROXY_TOKEN` es el **dueño** y conserva su espacio de siempre. Pue
 | `/miembros` | GET | dueño | `{miembros:[{id, nombre, creado, usado}]}` |
 | `/miembros?id=` | DELETE | dueño | Le quita el acceso y borra todo lo suyo del servidor |
 
-Aquí solo se guarda el hash de la contraseña de cada persona. Su espacio es `m-<id>`. La IA del servidor (que gasta la clave del dueño) es solo para el dueño. `/store/refresh` actualiza solo el espacio de quien lo pide; el cron, todos. La app cifra en el dispositivo la copia de cada invitada (AES-GCM) y solo deja en claro las sesiones del banco que necesita el cron. Pruebas: `node --test test/`.
+Aquí solo se guarda el hash de la contraseña de cada persona. Su espacio es `m-<id>`. La IA del servidor (que gasta la clave del dueño) es solo para el dueño. `/store/refresh` actualiza solo el espacio de quien lo pide; el cron, todos. La app cifra en el dispositivo la copia de cada invitada (AES-GCM) y solo deja en claro las sesiones del banco que necesita el cron. Pruebas: `node --test`.
 
 Las tablas se crean con `CREATE TABLE IF NOT EXISTS` en cada petición: desplegar no exige migraciones.
 

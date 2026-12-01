@@ -1,5 +1,5 @@
 // Personas de casa: cada una con su espacio, aislado del dueño y de las demás.
-// Ejecutar: node --test test/   (Node 22+, usa node:sqlite como D1 de mentira; datos inventados)
+// Ejecutar: node --test   (Node 22+, usa node:sqlite como D1 de mentira; datos inventados)
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
