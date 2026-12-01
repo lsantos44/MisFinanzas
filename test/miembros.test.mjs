@@ -1,5 +1,5 @@
 // Personas de casa: cada una con su espacio, aislado del dueño y de las demás.
-// Ejecutar: node --test test/   (Node 22+, usa node:sqlite como D1 de mentira; datos inventados)
+// Ejecutar: node --test   (Node 22+, usa node:sqlite como D1 de mentira; datos inventados)
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
@@ -83,6 +83,20 @@ test("quitar a una persona le cierra la puerta y borra todo lo suyo, sin tocar l
   for (const t of ["store", "store_history"]) assert.equal(env.DB._db.prepare(`SELECT COUNT(*) n FROM ${t} WHERE k = ?`).get(k).n, 0, t);
   const delDueno = await (await pide(env, "/store", { token: DUENO })).json();
   assert.equal(delDueno.payload.cfg.a, 1);
+});
+
+test("la invitación es de un solo uso: al abrirla se cambia la contraseña", async () => {
+  const env = entorno();
+  const { token } = await (await pide(env, "/miembros", { token: DUENO, method: "POST", body: { nombre: "Ana" } })).json();
+  await guarda(env, token, { cifrado: { iv: "1", datos: "2" } });
+  const r = await pide(env, "/miembros/renovar", { token, method: "POST" });
+  assert.equal(r.status, 200);
+  const nuevo = (await r.json()).token;
+  assert.notEqual(nuevo, token);
+  assert.equal((await pide(env, "/store", { token })).status, 401);
+  const suyo = await (await pide(env, "/store", { token: nuevo })).json();
+  assert.equal(suyo.payload.cifrado.datos, "2");
+  assert.equal((await pide(env, "/miembros/renovar", { token: DUENO, method: "POST" })).status, 400);
 });
 
 test("la versión anuncia el rasgo «miembros»", async () => {
