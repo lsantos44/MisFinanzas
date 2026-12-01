@@ -88,7 +88,30 @@ function escapeHtml(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&am
 // secreto borrado por error) quedaba abierto a cualquiera que adivinara su dirección.
 // La comparación es de tiempo constante sobre los hashes: no deja medir cuántos caracteres
 // acierta un atacante.
-async function autorizado(request, env) {
+/* Quién llama: el dueño (la contraseña del Worker, PROXY_TOKEN) o una persona de casa que el
+   dueño ha invitado (su propia contraseña, guardada aquí solo como hash). Cada una tiene su
+   espacio `k`: su copia, su historial, su bandeja y sus precios, sin ver los de los demás.
+   El dueño conserva el espacio de siempre (nada que migrar). */
+async function miembrosInit(db) {
+  await db.prepare("CREATE TABLE IF NOT EXISTS miembros (id TEXT PRIMARY KEY, nombre TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, creado INTEGER NOT NULL, usado INTEGER)").run();
+}
+const hexDe = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+async function hashToken(t) { return hexDe(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("miembro:" + t))); }
+async function quien(request, env) {
+  if (!env.PROXY_TOKEN) return null;
+  if (await esDueno(request, env)) return { rol: "dueno", k: await storeKey(env) };
+  const m = /^Bearer\s+(.+)$/.exec(request.headers.get("Authorization") || "");
+  if (!m || !env.DB || m[1].length < 20) return null;
+  await miembrosInit(env.DB);
+  const row = await env.DB.prepare("SELECT id FROM miembros WHERE token_hash = ?").bind(await hashToken(m[1])).first();
+  if (!row) return null;
+  // Último uso, como mucho una vez por hora (para enseñarlo al dueño sin escribir en cada petición).
+  try { await env.DB.prepare("UPDATE miembros SET usado = ? WHERE id = ? AND (usado IS NULL OR usado < ?)").bind(Date.now(), row.id, Date.now() - 3600000).run(); } catch { /* no importa */ }
+  return { rol: "miembro", id: row.id, k: "m-" + row.id };
+}
+async function autorizado(request, env) { return !!(await quien(request, env)); }
+
+async function esDueno(request, env) {
   if (!env.PROXY_TOKEN) return false;
   const enc = new TextEncoder();
   const [a, b] = await Promise.all([
@@ -528,9 +551,9 @@ async function handleBank(request, env, url) {
    ============================================================ */
 // D1 no admite filas de más de ~2 MB: por encima, el guardado fallaba con un 500 genérico.
 const STORE_MAX_BYTES = 1900000;
-const BACKEND_VERSION = "2026-11-26";
+const BACKEND_VERSION = "2026-12-01";
 // Capacidades que la app comprueba para avisar de que conviene actualizar el servidor.
-const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia"];
+const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros"];
 const STORE_HISTORY = 10;                // versiones recientes que se conservan siempre
 const STORE_HISTORY_DAYS = 30;           // y, además, la última de cada día durante este tiempo
 
@@ -574,11 +597,12 @@ async function inboxInit(db) {
 
 // Baja lo reciente de todas las conexiones guardadas y lo deja en la bandeja.
 // Se llama desde el cron (sin petición HTTP) y desde /store/refresh para poder probarlo.
-async function refreshInbox(env, origen = "cron") {
+async function refreshInbox(env, origen = "cron", soloK = null) {
   if (!env.DB) return { error: "sin binding DB" };
   const db = env.DB;
   await storeInit(db); await inboxInit(db); await seenInit(db);
-  const rows = await db.prepare("SELECT k, payload FROM store").all();
+  // Forzado a mano: solo el espacio de quien lo pide. El cron, todos.
+  const rows = soloK ? await db.prepare("SELECT k, payload FROM store WHERE k = ?").bind(soloK).all() : await db.prepare("SELECT k, payload FROM store").all();
   const hoy = new Date().toISOString().slice(0, 10);
   const out = { cuentas: 0, nuevos: 0, errores: [] };
   for (const row of rows.results || []) {
@@ -645,7 +669,8 @@ async function handleStore(request, env, url) {
   // /store/status sin token solo mientras el Worker no tiene contraseña: el asistente lo usa para
   // comprobar la instalación antes de ponerla. Solo devuelve booleanos y recuentos.
   const abiertoStatus = url.pathname === "/store/status" && !env.PROXY_TOKEN;
-  if (!abiertoStatus && !(await autorizado(request, env))) return json({ error: env.PROXY_TOKEN ? "No autorizado" : "Este Worker aún no tiene contraseña (PROXY_TOKEN): no acepta peticiones hasta que se la pongas." }, 401);
+  const yo = abiertoStatus ? null : await quien(request, env);
+  if (!abiertoStatus && !yo) return json({ error: env.PROXY_TOKEN ? "No autorizado" : "Este Worker aún no tiene contraseña (PROXY_TOKEN): no acepta peticiones hasta que se la pongas." }, 401);
 
   // Estado de la configuracion: que ve el Worker realmente. Sin esto, "no se guarda el binding"
   // es indistinguible de "el binding esta pero falla la base", y se depura a ciegas desde el
@@ -657,6 +682,7 @@ async function handleStore(request, env, url) {
       allowOrigin: env.ALLOW_ORIGIN || "(sin definir)",
       enableBanking: !!env.EB_APP_ID && !!env.EB_PRIVATE_KEY,
       proxyIA: !!env.UPSTREAM_KEY,
+      ...(yo ? { rol: yo.rol } : {}),
     };
     if (env.DB) {
       try { await storeInit(env.DB); const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM store").first(); out.baseDatos = "responde"; out.filas = r ? r.n : 0; }
@@ -671,7 +697,7 @@ async function handleStore(request, env, url) {
 
   const db = env.DB;
   await storeInit(db);
-  const k = await storeKey(env);
+  const k = yo.k;
 
   // Historial: lista de versiones guardadas, o una versión concreta para recuperarla.
   if (url.pathname === "/store/history") {
@@ -716,7 +742,7 @@ async function handleStore(request, env, url) {
   }
 
   // Forzar una captura ahora, para probar sin esperar al cron.
-  if (url.pathname === "/store/refresh") return json(await refreshInbox(env, "manual"));
+  if (url.pathname === "/store/refresh") return json(await refreshInbox(env, "manual", k));
 
   // Cómo fue la última captura (del cron o forzada). La app lo enseña en Ajustes → Banco.
   if (url.pathname === "/store/cron") {
@@ -791,7 +817,8 @@ async function handleAI(request, env) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
   if (request.method !== "POST") return new Response("Solo POST", { status: 405, headers: cors });
   if (list.length && origin && !okOrigin) return new Response("Origen no permitido", { status: 403, headers: cors });
-  if (!(await autorizado(request, env))) return new Response("No autorizado", { status: 401, headers: cors });
+  // La IA del servidor gasta el crédito del dueño: solo para él.
+  if (!(await esDueno(request, env))) return new Response("No autorizado", { status: 401, headers: cors });
   const base = (env.UPSTREAM_BASE || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
   const path = new URL(request.url).pathname.replace(/^\/v1(?=\/)/, "");
   // Solo lo que usa la app, y con tope de respuesta: con el token se podía llamar a cualquier
@@ -966,15 +993,62 @@ async function resolverCotizacion({ isin, nombre, tipo, ticker = "", bolsa = "" 
   return { simbolo: null };
 }
 
+/* Personas de casa. Solo el dueño invita, ve la lista y quita. Al invitar se crea una contraseña
+   aleatoria que se devuelve UNA vez (aquí solo se guarda su hash). Quitar a alguien borra todo lo
+   suyo de este servidor: copia, historial, bandeja, registro y precios que seguía. */
+async function handleMiembros(request, env, url) {
+  const cors = corsFor(request, env, "GET, POST, DELETE, OPTIONS");
+  const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { ...cors, "Content-Type": "application/json; charset=utf-8" } });
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+  const yo = await quien(request, env);
+  if (!yo) return json({ error: "No autorizado" }, 401);
+  if (yo.rol !== "dueno") return json({ error: "Solo quien instaló el servidor puede gestionar las personas." }, 403);
+  if (!env.DB) return json({ error: "Falta el binding D1 llamado DB." }, 503);
+  const db = env.DB;
+  await miembrosInit(db);
+  if (request.method === "GET") {
+    const rs = await db.prepare("SELECT id, nombre, creado, usado FROM miembros ORDER BY creado").all();
+    return json({ miembros: rs.results || [] });
+  }
+  if (request.method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    const nombre = String(body.nombre || "").trim().slice(0, 40);
+    if (!nombre) return json({ error: "Falta el nombre." }, 400);
+    const n = await db.prepare("SELECT COUNT(*) AS n FROM miembros").first();
+    if (n && n.n >= 10) return json({ error: "Como mucho 10 personas por servidor." }, 400);
+    const id = hexDe(crypto.getRandomValues(new Uint8Array(8)));
+    const token = b64urlBuf(crypto.getRandomValues(new Uint8Array(32)));
+    await db.prepare("INSERT INTO miembros (id, nombre, token_hash, creado) VALUES (?, ?, ?, ?)").bind(id, nombre, await hashToken(token), Date.now()).run();
+    return json({ id, nombre, token });
+  }
+  if (request.method === "DELETE") {
+    const id = String(url.searchParams.get("id") || "");
+    if (!/^[0-9a-f]{16}$/.test(id)) return json({ error: "Falta la persona." }, 400);
+    const k = "m-" + id;
+    await storeInit(db); await inboxInit(db); await preciosInit(db);
+    await db.batch([
+      db.prepare("DELETE FROM miembros WHERE id = ?").bind(id),
+      db.prepare("DELETE FROM store WHERE k = ?").bind(k),
+      db.prepare("DELETE FROM store_history WHERE k = ?").bind(k),
+      db.prepare("DELETE FROM inbox WHERE k = ?").bind(k),
+      db.prepare("DELETE FROM inbox_log WHERE k = ?").bind(k),
+      db.prepare("DELETE FROM precios_seguir WHERE k = ?").bind(k),
+    ]);
+    return json({ ok: true });
+  }
+  return json({ error: "método no permitido" }, 405);
+}
+
 async function handleInversiones(request, env, url) {
   const cors = corsFor(request, env, "GET, POST, OPTIONS");
   const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { ...cors, "Content-Type": "application/json; charset=utf-8" } });
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
-  if (!(await autorizado(request, env))) return json({ error: "No autorizado" }, 401);
+  const yo = await quien(request, env);
+  if (!yo) return json({ error: "No autorizado" }, 401);
   if (!env.DB) return json({ error: "Falta el binding D1 llamado DB." }, 503);
   const db = env.DB;
   await preciosInit(db);
-  const k = await storeKey(env);
+  const k = yo.k;
 
   // Buscar por ISIN, ticker o nombre: candidatos con su tipo y bolsa, para elegir el bueno.
   if (url.pathname === "/inversiones/buscar") {
@@ -1072,6 +1146,10 @@ export default {
     // (cada usuario tiene el suyo y no se actualiza solo). No expone nada privado.
     if (url.pathname === "/version") {
       return new Response(JSON.stringify({ version: BACKEND_VERSION, rasgos: BACKEND_RASGOS }), { status: 200, headers: { ...corsFor(request, env, "GET, OPTIONS"), "Content-Type": "application/json" } });
+    }
+    if (url.pathname === "/miembros") {
+      try { return await handleMiembros(request, env, url); }
+      catch (e) { return new Response(JSON.stringify({ error: "Error en personas: " + (e && e.message ? e.message : e) }), { status: 500, headers: { ...corsFor(request, env, "GET, POST, DELETE, OPTIONS"), "Content-Type": "application/json" } }); }
     }
     if (url.pathname.startsWith("/inversiones/")) {
       try { return await handleInversiones(request, env, url); }
