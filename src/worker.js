@@ -99,17 +99,64 @@ const hexDe = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padSta
 async function hashToken(t) { return hexDe(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("miembro:" + t))); }
 async function quien(request, env) {
   if (!env.PROXY_TOKEN) return null;
+  if (await bloqueada(request, env)) return null;
   if (await esDueno(request, env)) return { rol: "dueno", k: await storeKey(env) };
   const m = /^Bearer\s+(.+)$/.exec(request.headers.get("Authorization") || "");
-  if (!m || !env.DB || m[1].length < 20) return null;
+  if (!m || !env.DB || m[1].length < 20) { await anotarFallo(request, env); return null; }
   await miembrosInit(env.DB);
   const row = await env.DB.prepare("SELECT id FROM miembros WHERE token_hash = ?").bind(await hashToken(m[1])).first();
-  if (!row) return null;
+  if (!row) { await anotarFallo(request, env); return null; }
   // Último uso, como mucho una vez por hora (para enseñarlo al dueño sin escribir en cada petición).
   try { await env.DB.prepare("UPDATE miembros SET usado = ? WHERE id = ? AND (usado IS NULL OR usado < ?)").bind(Date.now(), row.id, Date.now() - 3600000).run(); } catch { /* no importa */ }
   return { rol: "miembro", id: row.id, k: "m-" + row.id };
 }
 async function autorizado(request, env) { return !!(await quien(request, env)); }
+
+/* Freno a quien intenta adivinar contraseñas: más de 30 fallos en una hora desde la misma IP y esa
+   IP deja de poder probar hasta la hora siguiente (aunque acierte). Una persona que se equivoca
+   no llega nunca; un script que prueba miles, sí. */
+const FALLOS_MAX = 30;
+async function fallosInit(db) {
+  await db.prepare("CREATE TABLE IF NOT EXISTS auth_fallos (ip TEXT NOT NULL, hora INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (ip, hora))").run();
+}
+const horaActual = () => Math.floor(Date.now() / 3600000);
+async function bloqueada(request, env) {
+  if (!env.DB) return false;
+  const ip = request.headers.get("CF-Connecting-IP") || "";
+  if (!ip) return false;
+  try {
+    await fallosInit(env.DB);
+    const r = await env.DB.prepare("SELECT n FROM auth_fallos WHERE ip = ? AND hora = ?").bind(ip, horaActual()).first();
+    return !!(r && r.n >= FALLOS_MAX);
+  } catch { return false; }
+}
+async function anotarFallo(request, env) {
+  if (!env.DB || !request.headers.get("Authorization")) return;
+  const ip = request.headers.get("CF-Connecting-IP") || "";
+  if (!ip) return;
+  try {
+    await fallosInit(env.DB);
+    const h = horaActual();
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO auth_fallos (ip, hora, n) VALUES (?, ?, 1) ON CONFLICT(ip, hora) DO UPDATE SET n = n + 1").bind(ip, h),
+      env.DB.prepare("DELETE FROM auth_fallos WHERE hora < ?").bind(h - 24),
+    ]);
+  } catch { /* el freno no debe tumbar nada */ }
+}
+
+/* Cada conexión bancaria es de quien la usó primero (su espacio k). Con personas de casa en el
+   mismo servidor, sin esto bastaba conocer el identificador de una sesión ajena para leer sus
+   movimientos o revocarla. El dueño puede recuperar las suyas aunque cambie su contraseña (su k
+   cambia con ella); una invitada nunca toca las de otro. */
+async function sesionDe(env, sid, yo) {
+  if (!env.DB || !sid) return true;
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS bank_owner (session TEXT PRIMARY KEY, k TEXT NOT NULL, at INTEGER NOT NULL)").run();
+  const row = await env.DB.prepare("SELECT k FROM bank_owner WHERE session = ?").bind(sid).first();
+  if (row && row.k === yo.k) return true;
+  if (row && !(yo.rol === "dueno" && !String(row.k).startsWith("m-"))) return false;
+  await env.DB.prepare("INSERT INTO bank_owner (session, k, at) VALUES (?, ?, ?) ON CONFLICT(session) DO UPDATE SET k = excluded.k, at = excluded.at").bind(sid, yo.k, Date.now()).run();
+  return true;
+}
 
 async function esDueno(request, env) {
   if (!env.PROXY_TOKEN) return false;
@@ -254,6 +301,7 @@ async function handleBank(request, env, url) {
     if (!(await autorizado(request, env))) return new Response(JSON.stringify({ error: "No autorizado" }), { status: 401, headers: { ...cors, "Content-Type": "application/json" } });
     const sid = url.searchParams.get("session");
     if (!sid) return new Response(JSON.stringify({ error: "falta ?session=" }), { status: 400, headers: { ...cors, "Content-Type": "application/json" } });
+    if (!(await sesionDe(env, sid, await quien(request, env)))) return new Response(JSON.stringify({ error: "Esta conexión bancaria es de otra persona de este servidor." }), { status: 403, headers: { ...cors, "Content-Type": "application/json" } });
     // `date_to` iba dos días en el FUTURO. Varios bancos españoles rechazan de plano un rango
     // que pide movimientos que aún no existen, y CaixaBank contesta 400 ASPSP_ERROR "Unknown
     // error", que no dice nada. Se recorta a hoy salvo que se pida otra cosa a mano.
@@ -315,6 +363,7 @@ async function handleBank(request, env, url) {
     if (!(await autorizado(request, env))) return new Response(JSON.stringify({ error: "No autorizado" }), { status: 401, headers: { ...cors, "Content-Type": "application/json" } });
     const sid = url.searchParams.get("session");
     if (!sid) return new Response(JSON.stringify({ error: "falta ?session=" }), { status: 400, headers: { ...cors, "Content-Type": "application/json" } });
+    if (!(await sesionDe(env, sid, await quien(request, env)))) return new Response(JSON.stringify({ error: "Esta conexión bancaria es de otra persona de este servidor." }), { status: 403, headers: { ...cors, "Content-Type": "application/json" } });
     const sr = await ebFetch(env, `/sessions/${encodeURIComponent(sid)}`);
     if (!sr.ok) return new Response(await sr.text(), { status: sr.status, headers: { ...cors, "Content-Type": "application/json" } });
     const sess = await sr.json();
@@ -360,6 +409,7 @@ async function handleBank(request, env, url) {
     if (!(await autorizado(request, env))) return new Response(JSON.stringify({ error: "No autorizado" }), { status: 401, headers: { ...cors, "Content-Type": "application/json" } });
     const sid = url.searchParams.get("session");
     if (!sid) return new Response(JSON.stringify({ error: "falta ?session=" }), { status: 400, headers: { ...cors, "Content-Type": "application/json" } });
+    if (!(await sesionDe(env, sid, await quien(request, env)))) return new Response(JSON.stringify({ error: "Esta conexión bancaria es de otra persona de este servidor." }), { status: 403, headers: { ...cors, "Content-Type": "application/json" } });
     const wantUid = url.searchParams.get("account") || null;
     const sr = await ebFetch(env, `/sessions/${encodeURIComponent(sid)}`);
     if (!sr.ok) return new Response(await sr.text(), { status: sr.status, headers: { ...cors, "Content-Type": "application/json" } });
@@ -417,6 +467,7 @@ async function handleBank(request, env, url) {
     if (!(await autorizado(request, env))) return new Response(JSON.stringify({ error: "No autorizado" }), { status: 401, headers: { ...cors, "Content-Type": "application/json" } });
     const sid = url.searchParams.get("session");
     if (!sid) return new Response(JSON.stringify({ error: "falta ?session=" }), { status: 400, headers: { ...cors, "Content-Type": "application/json" } });
+    if (!(await sesionDe(env, sid, await quien(request, env)))) return new Response(JSON.stringify({ error: "Esta conexión bancaria es de otra persona de este servidor." }), { status: 403, headers: { ...cors, "Content-Type": "application/json" } });
     const r = await ebFetch(env, `/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" });
     return new Response(await r.text() || JSON.stringify({ ok: r.ok, status: r.status }), { status: r.status, headers: { ...cors, "Content-Type": "application/json" } });
   }
@@ -551,9 +602,9 @@ async function handleBank(request, env, url) {
    ============================================================ */
 // D1 no admite filas de más de ~2 MB: por encima, el guardado fallaba con un 500 genérico.
 const STORE_MAX_BYTES = 1900000;
-const BACKEND_VERSION = "2026-12-01";
+const BACKEND_VERSION = "2026-12-02";
 // Capacidades que la app comprueba para avisar de que conviene actualizar el servidor.
-const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros"];
+const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros", "banco-por-persona", "freno-contrasenas"];
 const STORE_HISTORY = 10;                // versiones recientes que se conservan siempre
 const STORE_HISTORY_DAYS = 30;           // y, además, la última de cada día durante este tiempo
 
@@ -622,6 +673,8 @@ async function refreshInbox(env, origen = "cron", soloK = null) {
     const hasta = new Date().toISOString().slice(0, 10);
     for (const c of conns) {
       if (!c.sessionId) continue;
+      // Solo las conexiones de este espacio: una copia no puede apuntar a la sesión de otra persona.
+      if (!(await sesionDe(env, c.sessionId, { k: row.k, rol: String(row.k).startsWith("m-") ? "miembro" : "dueno" }))) { mio.omitidas.push(`${c.aspsp}: conexión de otra persona`); continue; }
       if (limiteHoy) { mio.omitidas.push(`${c.aspsp}: límite diario del banco alcanzado, se reanuda mañana`); mio.limite = true; continue; }
       if (origen === "cron") {
         const vis = await db.prepare("SELECT at FROM bank_seen WHERE session = ?").bind(c.sessionId).first();
@@ -818,7 +871,7 @@ async function handleAI(request, env) {
   if (request.method !== "POST") return new Response("Solo POST", { status: 405, headers: cors });
   if (list.length && origin && !okOrigin) return new Response("Origen no permitido", { status: 403, headers: cors });
   // La IA del servidor gasta el crédito del dueño: solo para él.
-  if (!(await esDueno(request, env))) return new Response("No autorizado", { status: 401, headers: cors });
+  if ((await bloqueada(request, env)) || !(await esDueno(request, env))) { await anotarFallo(request, env); return new Response("No autorizado", { status: 401, headers: cors }); }
   const base = (env.UPSTREAM_BASE || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
   const path = new URL(request.url).pathname.replace(/^\/v1(?=\/)/, "");
   // Solo lo que usa la app, y con tope de respuesta: con el token se podía llamar a cualquier

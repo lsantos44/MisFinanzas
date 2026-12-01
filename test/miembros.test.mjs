@@ -18,8 +18,8 @@ function d1() {
 
 const DUENO = "contrasena-del-dueno-larga-1234";
 const entorno = () => ({ PROXY_TOKEN: DUENO, DB: d1(), UPSTREAM_KEY: "x", UPSTREAM_BASE: "http://127.0.0.1:9" });
-const pide = (env, ruta, { token, method = "GET", body } = {}) => worker.fetch(new Request("https://w.test" + ruta, {
-  method, headers: { ...(token ? { Authorization: "Bearer " + token } : {}), ...(body ? { "Content-Type": "application/json" } : {}), Origin: "https://app.test" },
+const pide = (env, ruta, { token, method = "GET", body, ip = "203.0.113.1" } = {}) => worker.fetch(new Request("https://w.test" + ruta, {
+  method, headers: { ...(token ? { Authorization: "Bearer " + token } : {}), ...(body ? { "Content-Type": "application/json" } : {}), Origin: "https://app.test", "CF-Connecting-IP": ip },
   body: body ? JSON.stringify(body) : undefined,
 }), env);
 const guarda = (env, token, datos, version = 0) => pide(env, "/store", { token, method: "PUT", body: { payload: datos, baseVersion: version } });
@@ -102,4 +102,26 @@ test("la invitación es de un solo uso: al abrirla se cambia la contraseña", as
 test("la versión anuncia el rasgo «miembros»", async () => {
   const v = await (await pide(entorno(), "/version")).json();
   assert.ok(v.rasgos.includes("miembros"));
+});
+
+test("una conexión bancaria es de quien la usó primero: la invitada no lee ni revoca la del dueño", async () => {
+  const env = { ...entorno(), EB_APP_ID: "x", EB_PRIVATE_KEY: "no-es-una-clave" };
+  const { token } = await (await pide(env, "/miembros", { token: DUENO, method: "POST", body: { nombre: "Ana" } })).json();
+  await pide(env, "/bank/accounts?session=sesion-del-dueno", { token: DUENO }); // la reclama (luego falla al ir al banco: da igual)
+  for (const ruta of ["/bank/accounts", "/bank/transactions", "/bank/balance", "/bank/revoke"]) {
+    assert.equal((await pide(env, ruta + "?session=sesion-del-dueno", { token })).status, 403, ruta);
+  }
+  // La suya sí, y el dueño no puede quedársela.
+  assert.notEqual((await pide(env, "/bank/accounts?session=sesion-de-ana", { token })).status, 403);
+  assert.equal((await pide(env, "/bank/accounts?session=sesion-de-ana", { token: DUENO })).status, 403);
+  // Si el dueño cambia su contraseña, sigue siendo dueño de sus conexiones.
+  const env2 = { ...env, PROXY_TOKEN: "otra-contrasena-del-dueno-larga-99" };
+  assert.notEqual((await pide(env2, "/bank/accounts?session=sesion-del-dueno", { token: env2.PROXY_TOKEN })).status, 403);
+});
+
+test("freno a contraseñas: tras 30 fallos en una hora esa IP no entra (aunque acierte); otra IP sí", async () => {
+  const env = entorno();
+  for (let i = 0; i < 30; i++) await pide(env, "/store", { token: "contrasena-equivocada-" + i, ip: "198.51.100.7" });
+  assert.equal((await pide(env, "/store", { token: DUENO, ip: "198.51.100.7" })).status, 401);
+  assert.equal((await pide(env, "/store", { token: DUENO, ip: "198.51.100.8" })).status, 200);
 });

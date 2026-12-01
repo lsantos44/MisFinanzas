@@ -45,6 +45,10 @@ Quien tiene `PROXY_TOKEN` es el **dueño** y conserva su espacio de siempre. Pue
 
 Aquí solo se guarda el hash de la contraseña de cada persona. Su espacio es `m-<id>`. La IA del servidor (que gasta la clave del dueño) es solo para el dueño. `/store/refresh` actualiza solo el espacio de quien lo pide; el cron, todos. La app cifra en el dispositivo la copia de cada invitada (AES-GCM) y solo deja en claro las sesiones del banco que necesita el cron. Pruebas: `node --test`.
 
+**Conexiones bancarias por persona**: cada sesión de Enable Banking queda ligada al espacio que la usa primero (`bank_owner`). Otra persona del mismo servidor no puede leerla, revocarla ni meterla en su copia para que el cron la baje. El dueño conserva las suyas aunque cambie `PROXY_TOKEN`.
+
+**Freno a contraseñas**: más de 30 intentos fallidos en una hora desde una IP bloquean esa IP hasta la hora siguiente (`auth_fallos`). Aun así, usa un `PROXY_TOKEN` largo y aleatorio (32 caracteres o más).
+
 Las tablas se crean con `CREATE TABLE IF NOT EXISTS` en cada petición: desplegar no exige migraciones.
 
 Tablas: `store` y `store_history` (la copia y sus 10 versiones anteriores), `inbox` (movimientos que el cron baja con la app cerrada), `inbox_log` (resultado de la última pasada del cron, que la app muestra en Ajustes → Banco) y `bank_seen` (cuándo se consultó por última vez cada sesión del banco). Esta última existe por el límite de PSD2 de 4 consultas diarias sin el usuario presente: el cron no consulta si la app lo hizo hace menos de 4 horas, ni insiste el día que el banco ya respondió 429.
