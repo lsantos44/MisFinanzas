@@ -32,6 +32,18 @@ El cuerpo del PUT es `{baseVersion, payload}`. La escritura solo se acepta si `b
 
 La clave de almacenamiento es `SHA-256("finz:" + PROXY_TOKEN)` truncado a 16 bytes. Dos tokens distintos sobre el mismo Worker no comparten datos.
 
+### Personas de casa
+
+Quien tiene `PROXY_TOKEN` es el **dueño** y conserva su espacio de siempre. Puede invitar a otras personas de casa, cada una con su propio espacio (copia, historial, bandeja del banco y precios) sin ver el de las demás:
+
+| Ruta | Método | Quién | Respuesta |
+|---|---|---|---|
+| `/miembros` | POST `{nombre}` | dueño | `{id, nombre, token}` — la contraseña se ve **solo esta vez** |
+| `/miembros` | GET | dueño | `{miembros:[{id, nombre, creado, usado}]}` |
+| `/miembros?id=` | DELETE | dueño | Le quita el acceso y borra todo lo suyo del servidor |
+
+Aquí solo se guarda el hash de la contraseña de cada persona. Su espacio es `m-<id>`. La IA del servidor (que gasta la clave del dueño) es solo para el dueño. `/store/refresh` actualiza solo el espacio de quien lo pide; el cron, todos. La app cifra en el dispositivo la copia de cada invitada (AES-GCM) y solo deja en claro las sesiones del banco que necesita el cron. Pruebas: `node --test test/`.
+
 Las tablas se crean con `CREATE TABLE IF NOT EXISTS` en cada petición: desplegar no exige migraciones.
 
 Tablas: `store` y `store_history` (la copia y sus 10 versiones anteriores), `inbox` (movimientos que el cron baja con la app cerrada), `inbox_log` (resultado de la última pasada del cron, que la app muestra en Ajustes → Banco) y `bank_seen` (cuándo se consultó por última vez cada sesión del banco). Esta última existe por el límite de PSD2 de 4 consultas diarias sin el usuario presente: el cron no consulta si la app lo hizo hace menos de 4 horas, ni insiste el día que el banco ya respondió 429.
