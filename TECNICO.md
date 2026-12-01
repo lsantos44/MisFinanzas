@@ -8,6 +8,7 @@ Worker de Cloudflare. Tres responsabilidades: almacenamiento (D1), Enable Bankin
 |---|---|---|---|
 | `DB` | Binding D1 | Para sincronizar | Base de datos del almacenamiento |
 | `PROXY_TOKEN` | Secret | Sí | Autoriza las llamadas; también deriva la clave de almacenamiento |
+| `PROXY_TOKEN_ANTERIOR` | Secret | No | Solo al cambiar `PROXY_TOKEN`: traslada tus datos de la contraseña de antes a la nueva |
 | `ALLOW_ORIGIN` | Text | Sí | Orígenes permitidos (CORS). Admite lista separada por comas |
 | `EB_APP_ID` | Text/Secret | Para el banco | Application ID de Enable Banking |
 | `EB_PRIVATE_KEY` | Secret | Para el banco | Contenido del `.pem`, con las líneas BEGIN/END |
@@ -48,6 +49,12 @@ Aquí solo se guarda el hash de la contraseña de cada persona. Su espacio es `m
 **Conexiones bancarias por persona**: cada sesión de Enable Banking queda ligada al espacio que la usa primero (`bank_owner`). Otra persona del mismo servidor no puede leerla, revocarla ni meterla en su copia para que el cron la baje. El dueño conserva las suyas aunque cambie `PROXY_TOKEN`.
 
 **Freno a contraseñas**: más de 30 intentos fallidos en una hora desde una IP bloquean esa IP hasta la hora siguiente (`auth_fallos`). Aun así, usa un `PROXY_TOKEN` largo y aleatorio (32 caracteres o más).
+
+**Inicio de la conexión bancaria**: `/bank/auth` es una navegación y no puede llevar contraseña. Por eso la app registra antes, con su contraseña, un código de un solo uso (`POST /bank/inicio {nonce}`, tabla `bank_inicio`). `/bank/auth` solo arranca con un código registrado, sin usar y de menos de 30 minutos, y en la vuelta la sesión queda ligada a quien la empezó.
+
+**Cambiar `PROXY_TOKEN` sin perder datos**: tus datos van ligados al resumen de la contraseña. Pon la de antes en el secreto `PROXY_TOKEN_ANTERIOR` y la nueva en `PROXY_TOKEN`: la primera vez que entras con la nueva se trasladan tu copia, su historial, tu bandeja, los precios que sigues y tus conexiones bancarias. La de antes deja de abrir nada; luego puedes borrar `PROXY_TOKEN_ANTERIOR`.
+
+**Invitaciones**: caducan si nadie las abre en 72 horas.
 
 Las tablas se crean con `CREATE TABLE IF NOT EXISTS` en cada petición: desplegar no exige migraciones.
 
