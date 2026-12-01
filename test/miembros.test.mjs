@@ -125,3 +125,35 @@ test("freno a contraseñas: tras 30 fallos en una hora esa IP no entra (aunque a
   assert.equal((await pide(env, "/store", { token: DUENO, ip: "198.51.100.7" })).status, 401);
   assert.equal((await pide(env, "/store", { token: DUENO, ip: "198.51.100.8" })).status, 200);
 });
+
+test("cambiar la contraseña del servidor no pierde nada (con PROXY_TOKEN_ANTERIOR)", async () => {
+  const env = entorno();
+  await guarda(env, DUENO, { cfg: { de: "antes" } });
+  await guarda(env, DUENO, { cfg: { de: "antes2" } }, 1);
+  const nueva = "contrasena-nueva-del-dueno-muy-larga-0001";
+  const env2 = { ...env, PROXY_TOKEN: nueva, PROXY_TOKEN_ANTERIOR: DUENO };
+  const r = await (await pide(env2, "/store", { token: nueva })).json();
+  assert.equal(r.payload.cfg.de, "antes2");
+  const h = await (await pide(env2, "/store/history", { token: nueva })).json();
+  assert.equal(h.versions.length, 2);
+  assert.equal((await pide(env2, "/store", { token: DUENO })).status, 401); // la vieja ya no abre nada
+});
+
+test("una invitación sin abrir caduca a las 72 horas", async () => {
+  const env = entorno();
+  const { token, id } = await (await pide(env, "/miembros", { token: DUENO, method: "POST", body: { nombre: "Ana" } })).json();
+  env.DB._db.prepare("UPDATE miembros SET creado = ? WHERE id = ?").run(Date.now() - 73 * 3600000, id);
+  assert.equal((await pide(env, "/miembros/renovar", { token, method: "POST" })).status, 401);
+  const lista = await (await pide(env, "/miembros", { token: DUENO })).json();
+  assert.equal(lista.miembros[0].caducada, true);
+});
+
+test("el banco solo se puede empezar con un código registrado por la app, una sola vez", async () => {
+  const env = { ...entorno(), EB_APP_ID: "x", EB_PRIVATE_KEY: "no-es-una-clave", ALLOW_ORIGIN: "https://app.test" };
+  assert.equal((await pide(env, "/bank/auth?aspsp=Banco&country=ES")).status, 403);
+  assert.equal((await pide(env, "/bank/auth?aspsp=Banco&country=ES&nonce=codigo-inventado-123456")).status, 403);
+  assert.equal((await pide(env, "/bank/inicio", { method: "POST", body: { nonce: "codigo-de-la-app-1234567" } })).status, 401);
+  assert.equal((await pide(env, "/bank/inicio", { token: DUENO, method: "POST", body: { nonce: "codigo-de-la-app-1234567" } })).status, 200);
+  assert.notEqual((await pide(env, "/bank/auth?aspsp=Banco&country=ES&nonce=codigo-de-la-app-1234567")).status, 403); // sigue hacia el banco
+  assert.equal((await pide(env, "/bank/auth?aspsp=Banco&country=ES&nonce=codigo-de-la-app-1234567")).status, 403); // segunda vez, no
+});

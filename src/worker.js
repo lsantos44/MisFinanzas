@@ -100,16 +100,20 @@ async function hashToken(t) { return hexDe(await crypto.subtle.digest("SHA-256",
 async function quien(request, env) {
   if (!env.PROXY_TOKEN) return null;
   if (await bloqueada(request, env)) return null;
-  if (await esDueno(request, env)) return { rol: "dueno", k: await storeKey(env) };
+  if (await esDueno(request, env)) { const k = await storeKey(env); await migrarDueno(env, k); return { rol: "dueno", k }; }
   const m = /^Bearer\s+(.+)$/.exec(request.headers.get("Authorization") || "");
   if (!m || !env.DB || m[1].length < 20) { await anotarFallo(request, env); return null; }
   await miembrosInit(env.DB);
-  const row = await env.DB.prepare("SELECT id FROM miembros WHERE token_hash = ?").bind(await hashToken(m[1])).first();
+  const row = await env.DB.prepare("SELECT id, creado, usado FROM miembros WHERE token_hash = ?").bind(await hashToken(m[1])).first();
   if (!row) { await anotarFallo(request, env); return null; }
+  // Una invitación que nadie ha abierto en 72 horas caduca: si el enlace se quedó en un chat o un
+  // correo, ya no sirve. Quien invitó la ve como caducada y puede crear otra.
+  if (row.usado == null && Date.now() - row.creado > INVITACION_MS) return null;
   // Último uso, como mucho una vez por hora (para enseñarlo al dueño sin escribir en cada petición).
   try { await env.DB.prepare("UPDATE miembros SET usado = ? WHERE id = ? AND (usado IS NULL OR usado < ?)").bind(Date.now(), row.id, Date.now() - 3600000).run(); } catch { /* no importa */ }
   return { rol: "miembro", id: row.id, k: "m-" + row.id };
 }
+const INVITACION_MS = 72 * 3600000;
 async function autorizado(request, env) { return !!(await quien(request, env)); }
 
 /* Freno a quien intenta adivinar contraseñas: más de 30 fallos en una hora desde la misma IP y esa
@@ -482,6 +486,28 @@ async function handleBank(request, env, url) {
     return new Response(JSON.stringify(info || { error: "banco no encontrado" }), { status: info ? 200 : 404, headers: { ...cors, "Content-Type": "application/json" } });
   }
 
+  // La app registra aquí, con tu contraseña, el código de un solo uso con el que va a ir al banco.
+  // Así /bank/auth (que es una navegación y no puede llevar contraseña) solo arranca conexiones
+  // que tu app ha pedido: nadie puede usar tu cuenta de Enable Banking con solo saber la dirección.
+  if (url.pathname === "/bank/inicio") {
+    const cors = corsFor(request, env, "POST, OPTIONS");
+    const json = (o, st = 200) => new Response(JSON.stringify(o), { status: st, headers: { ...cors, "Content-Type": "application/json" } });
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+    if (request.method !== "POST") return json({ error: "método no permitido" }, 405);
+    const yo = await quien(request, env);
+    if (!yo) return json({ error: "No autorizado" }, 401);
+    if (!env.DB) return json({ error: "Falta el binding D1 llamado DB." }, 503);
+    const body = await request.json().catch(() => ({}));
+    const n = String(body.nonce || "");
+    if (!/^[A-Za-z0-9_-]{16,64}$/.test(n)) return json({ error: "código no válido" }, 400);
+    await inicioInit(env.DB);
+    await env.DB.batch([
+      env.DB.prepare("INSERT OR REPLACE INTO bank_inicio (nonce, k, at, usado) VALUES (?, ?, ?, 0)").bind(n, yo.k, Date.now()),
+      env.DB.prepare("DELETE FROM bank_inicio WHERE at < ?").bind(Date.now() - 86400000),
+    ]);
+    return json({ ok: true });
+  }
+
   // Iniciar la conexión: abre sesión y te redirige al banco para el login/SCA.
   if (url.pathname === "/bank/auth") {
     const name = url.searchParams.get("aspsp");
@@ -514,6 +540,13 @@ async function handleBank(request, env, url) {
     // Código de un solo uso que pone la app: vuelve con la sesión (&n=) y la app solo acepta la
     // vuelta que ella misma inició. Un ?bank_session= fabricado no lo lleva.
     const nonce = /^[A-Za-z0-9_-]{8,64}$/.test(url.searchParams.get("nonce") || "") ? url.searchParams.get("nonce") : "";
+    // Solo con un código que la app registró antes (con tu contraseña), sin usar y de hace menos
+    // de media hora.
+    const ini = nonce && env.DB ? (await inicioInit(env.DB), await env.DB.prepare("SELECT k, at, usado FROM bank_inicio WHERE nonce = ?").bind(nonce).first()) : null;
+    if (!ini || ini.usado || Date.now() - ini.at > 30 * 60000) {
+      return errorPage(env, "Empieza la conexión desde la app", "Por seguridad, la conexión con tu banco solo se puede empezar desde Mis Finanzas: «Conectar tu banco» o Ajustes → Banco. Si venías de ahí, vuelve a la app e inténtalo otra vez (el código caduca a la media hora y vale una sola vez).", 403);
+    }
+    await env.DB.prepare("UPDATE bank_inicio SET usado = 1 WHERE nonce = ?").bind(nonce).run();
     const state = url.searchParams.get("state") === "uuid"
       ? crypto.randomUUID()
       : b64urlStr(JSON.stringify({ n: name, c: country, p: psu, d: Math.round(secs / 86400), m: authMethod, r: Math.random().toString(36).slice(2, 8), ...(nonce ? { k: nonce } : {}) }));
@@ -566,11 +599,7 @@ async function handleBank(request, env, url) {
       return errorPage(env,
         bankErr ? "El banco no ha autorizado la conexión" : "El banco no ha devuelto el código de autorización",
         `Lo que respondió Enable Banking:\n${params}\n\nLo que le habíamos pedido:\n${pedido}\n\n` +
-        "Para probar variantes, abre a mano (cambiando NOMBRE):\n" +
-        `  ${url.origin}/bank/auth?aspsp=NOMBRE&country=ES&days=10\n` +
-        `  ${url.origin}/bank/auth?aspsp=NOMBRE&country=ES&psu=business\n` +
-        "Y para ver la ficha del banco en Enable Banking (métodos de autorización, validez máxima):\n" +
-        `  ${url.origin}/bank/aspsp?name=NOMBRE&country=ES  (desde Ajustes → Probar backend, necesita el token)`, 200);
+        "Vuelve a la app e inténtalo otra vez desde «Conectar tu banco». Para ver la ficha del banco (métodos de autorización, validez máxima): Ajustes → Banco → Probar servidor.", 200);
     }
     const sr = await ebFetch(env, "/sessions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code }) });
     if (!sr.ok) return errorPage(env, "Error creando la sesión", `Enable Banking respondió ${sr.status}:\n\n` + (await sr.text()).slice(0, 1200), 200);
@@ -583,6 +612,17 @@ async function handleBank(request, env, url) {
     if (!app) return errorPage(env, "Falta ALLOW_ORIGIN en el Worker", "No sé a qué URL devolverte. Tu sesión se ha creado igualmente:\n\nsession_id = " + sess.session_id, 200);
     let nonce = "";
     try { const st = JSON.parse(atob(String(url.searchParams.get("state") || "").replace(/-/g, "+").replace(/_/g, "/"))); if (/^[A-Za-z0-9_-]{8,64}$/.test(st.k || "")) nonce = st.k; } catch { /* state sin código */ }
+    // La conexión es de quien la empezó: su espacio queda como dueño desde ya.
+    if (nonce && env.DB) {
+      try {
+        await inicioInit(env.DB);
+        const ini = await env.DB.prepare("SELECT k FROM bank_inicio WHERE nonce = ?").bind(nonce).first();
+        if (ini) {
+          await env.DB.prepare("CREATE TABLE IF NOT EXISTS bank_owner (session TEXT PRIMARY KEY, k TEXT NOT NULL, at INTEGER NOT NULL)").run();
+          await env.DB.prepare("INSERT OR REPLACE INTO bank_owner (session, k, at) VALUES (?, ?, ?)").bind(sess.session_id, ini.k, Date.now()).run();
+        }
+      } catch { /* si falla, la primera persona que la use quedará como dueña */ }
+    }
     return Response.redirect(app + "/?bank_session=" + encodeURIComponent(sess.session_id) + (nonce ? "&n=" + nonce : ""), 302);
   }
 
@@ -602,17 +642,49 @@ async function handleBank(request, env, url) {
    ============================================================ */
 // D1 no admite filas de más de ~2 MB: por encima, el guardado fallaba con un 500 genérico.
 const STORE_MAX_BYTES = 1900000;
-const BACKEND_VERSION = "2026-12-02";
+const BACKEND_VERSION = "2026-12-03";
 // Capacidades que la app comprueba para avisar de que conviene actualizar el servidor.
-const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros", "banco-por-persona", "freno-contrasenas"];
+const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros", "banco-por-persona", "freno-contrasenas", "banco-inicio", "cambio-contrasena", "invitacion-caduca"];
 const STORE_HISTORY = 10;                // versiones recientes que se conservan siempre
 const STORE_HISTORY_DAYS = 30;           // y, además, la última de cada día durante este tiempo
 
 // La clave se DERIVA del token en vez de ser fija: si algún día dos personas comparten un
 // Worker, sus datos quedan separados sin tener que construir un sistema de usuarios.
-async function storeKey(env) {
-  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("finz:" + (env.PROXY_TOKEN || "sin-token")));
+async function storeKeyDe(token) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("finz:" + (token || "sin-token")));
   return [...new Uint8Array(buf)].slice(0, 16).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+async function storeKey(env) { return storeKeyDe(env.PROXY_TOKEN); }
+
+/* Cambiar la contraseña del servidor sin perder nada. Tus datos van ligados a ella (su resumen es
+   tu espacio k), así que al cambiarla empezarías de cero. Si pones la de antes en el secreto
+   PROXY_TOKEN_ANTERIOR, la primera vez que entras con la nueva se trasladan tu copia, su historial,
+   tu bandeja, los precios que sigues y tus conexiones bancarias. La de antes ya no abre nada. */
+const migrados = new Set();
+async function migrarDueno(env, kNueva) {
+  if (!env.PROXY_TOKEN_ANTERIOR || !env.DB || migrados.has(kNueva)) return;
+  const kVieja = await storeKeyDe(env.PROXY_TOKEN_ANTERIOR);
+  if (kVieja === kNueva) { migrados.add(kNueva); return; }
+  const db = env.DB;
+  await storeInit(db); await inboxInit(db); await preciosInit(db);
+  await db.prepare("CREATE TABLE IF NOT EXISTS bank_owner (session TEXT PRIMARY KEY, k TEXT NOT NULL, at INTEGER NOT NULL)").run();
+  const vieja = await db.prepare("SELECT 1 AS x FROM store WHERE k = ?").bind(kVieja).first();
+  const nueva = await db.prepare("SELECT 1 AS x FROM store WHERE k = ?").bind(kNueva).first();
+  if (vieja && !nueva) {
+    await db.batch([
+      db.prepare("UPDATE store SET k = ? WHERE k = ?").bind(kNueva, kVieja),
+      db.prepare("UPDATE store_history SET k = ? WHERE k = ?").bind(kNueva, kVieja),
+      db.prepare("UPDATE inbox SET k = ? WHERE k = ?").bind(kNueva, kVieja),
+      db.prepare("UPDATE OR IGNORE inbox_log SET k = ? WHERE k = ?").bind(kNueva, kVieja),
+      db.prepare("UPDATE OR IGNORE precios_seguir SET k = ? WHERE k = ?").bind(kNueva, kVieja),
+      db.prepare("UPDATE bank_owner SET k = ? WHERE k = ?").bind(kNueva, kVieja),
+    ]);
+  }
+  migrados.add(kNueva);
+}
+
+async function inicioInit(db) {
+  await db.prepare("CREATE TABLE IF NOT EXISTS bank_inicio (nonce TEXT PRIMARY KEY, k TEXT NOT NULL, at INTEGER NOT NULL, usado INTEGER NOT NULL DEFAULT 0)").run();
 }
 
 // Las tablas se crean al vuelo: desplegar el Worker no debe exigir ejecutar migraciones a
@@ -1070,7 +1142,7 @@ async function handleMiembros(request, env, url) {
   if (yo.rol !== "dueno") return json({ error: "Solo quien instaló el servidor puede gestionar las personas." }, 403);
   if (request.method === "GET") {
     const rs = await db.prepare("SELECT id, nombre, creado, usado FROM miembros ORDER BY creado").all();
-    return json({ miembros: rs.results || [] });
+    return json({ miembros: (rs.results || []).map((x) => ({ ...x, caducada: x.usado == null && Date.now() - x.creado > INVITACION_MS })) });
   }
   if (request.method === "POST") {
     const body = await request.json().catch(() => ({}));
