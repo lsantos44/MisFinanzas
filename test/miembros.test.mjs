@@ -85,6 +85,20 @@ test("quitar a una persona le cierra la puerta y borra todo lo suyo, sin tocar l
   assert.equal(delDueno.payload.cfg.a, 1);
 });
 
+test("la invitación es de un solo uso: al abrirla se cambia la contraseña", async () => {
+  const env = entorno();
+  const { token } = await (await pide(env, "/miembros", { token: DUENO, method: "POST", body: { nombre: "Ana" } })).json();
+  await guarda(env, token, { cifrado: { iv: "1", datos: "2" } });
+  const r = await pide(env, "/miembros/renovar", { token, method: "POST" });
+  assert.equal(r.status, 200);
+  const nuevo = (await r.json()).token;
+  assert.notEqual(nuevo, token);
+  assert.equal((await pide(env, "/store", { token })).status, 401);
+  const suyo = await (await pide(env, "/store", { token: nuevo })).json();
+  assert.equal(suyo.payload.cifrado.datos, "2");
+  assert.equal((await pide(env, "/miembros/renovar", { token: DUENO, method: "POST" })).status, 400);
+});
+
 test("la versión anuncia el rasgo «miembros»", async () => {
   const v = await (await pide(entorno(), "/version")).json();
   assert.ok(v.rasgos.includes("miembros"));

@@ -1002,10 +1002,19 @@ async function handleMiembros(request, env, url) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
   const yo = await quien(request, env);
   if (!yo) return json({ error: "No autorizado" }, 401);
-  if (yo.rol !== "dueno") return json({ error: "Solo quien instaló el servidor puede gestionar las personas." }, 403);
   if (!env.DB) return json({ error: "Falta el binding D1 llamado DB." }, 503);
   const db = env.DB;
   await miembrosInit(db);
+  // La invitación es de un solo uso: al abrirla, el dispositivo de la invitada cambia su
+  // contraseña por una nueva que solo conoce ella. El enlace que circuló (WhatsApp, correo)
+  // deja de valer, y quien invitó tampoco puede entrar en su espacio.
+  if (url.pathname === "/miembros/renovar" && request.method === "POST") {
+    if (yo.rol !== "miembro") return json({ error: "Solo para personas invitadas." }, 400);
+    const token = b64urlBuf(crypto.getRandomValues(new Uint8Array(32)));
+    await db.prepare("UPDATE miembros SET token_hash = ?, usado = ? WHERE id = ?").bind(await hashToken(token), Date.now(), yo.id).run();
+    return json({ token });
+  }
+  if (yo.rol !== "dueno") return json({ error: "Solo quien instaló el servidor puede gestionar las personas." }, 403);
   if (request.method === "GET") {
     const rs = await db.prepare("SELECT id, nombre, creado, usado FROM miembros ORDER BY creado").all();
     return json({ miembros: rs.results || [] });
@@ -1147,7 +1156,7 @@ export default {
     if (url.pathname === "/version") {
       return new Response(JSON.stringify({ version: BACKEND_VERSION, rasgos: BACKEND_RASGOS }), { status: 200, headers: { ...corsFor(request, env, "GET, OPTIONS"), "Content-Type": "application/json" } });
     }
-    if (url.pathname === "/miembros") {
+    if (url.pathname === "/miembros" || url.pathname === "/miembros/renovar") {
       try { return await handleMiembros(request, env, url); }
       catch (e) { return new Response(JSON.stringify({ error: "Error en personas: " + (e && e.message ? e.message : e) }), { status: 500, headers: { ...corsFor(request, env, "GET, POST, DELETE, OPTIONS"), "Content-Type": "application/json" } }); }
     }
