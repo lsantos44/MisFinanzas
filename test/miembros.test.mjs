@@ -179,3 +179,16 @@ test("IA compartida: solo si el dueño lo permite, con tope al mes y gasto a la 
     assert.equal((await (await pide(env, "/miembros", { token: DUENO })).json()).usoDueno.n, 1);
   } finally { globalThis.fetch = fetchReal; }
 });
+
+test("la invitada sabe si tiene la IA de casa; al quitarla, sus conexiones bancarias quedan libres", async () => {
+  const env = { ...entorno(), EB_APP_ID: "x", EB_PRIVATE_KEY: "no-es-una-clave" };
+  const { token, id } = await (await pide(env, "/miembros", { token: DUENO, method: "POST", body: { nombre: "Ana" } })).json();
+  assert.deepEqual((await (await pide(env, "/miembros/yo", { token })).json()).ia, false);
+  await pide(env, "/miembros?id=" + id, { token: DUENO, method: "PATCH", body: { ia: true, iaTope: 100 } });
+  const yo = await (await pide(env, "/miembros/yo", { token })).json();
+  assert.equal(yo.ia, true); assert.equal(yo.iaTope, 100);
+  await pide(env, "/bank/accounts?session=sesion-de-ana", { token }); // la reclama
+  await pide(env, "/miembros?id=" + id, { token: DUENO, method: "DELETE" });
+  const otra = await (await pide(env, "/miembros", { token: DUENO, method: "POST", body: { nombre: "Ana" } })).json();
+  assert.notEqual((await pide(env, "/bank/accounts?session=sesion-de-ana", { token: otra.token })).status, 403);
+});
