@@ -649,9 +649,9 @@ async function handleBank(request, env, url) {
    ============================================================ */
 // D1 no admite filas de más de ~2 MB: por encima, el guardado fallaba con un 500 genérico.
 const STORE_MAX_BYTES = 1900000;
-const BACKEND_VERSION = "2026-12-04";
+const BACKEND_VERSION = "2026-12-05";
 // Capacidades que la app comprueba para avisar de que conviene actualizar el servidor.
-const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros", "banco-por-persona", "freno-contrasenas", "banco-inicio", "cambio-contrasena", "invitacion-caduca", "ia-compartida"];
+const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros", "banco-por-persona", "freno-contrasenas", "banco-inicio", "cambio-contrasena", "invitacion-caduca", "ia-compartida", "miembro-yo"];
 const STORE_HISTORY = 10;                // versiones recientes que se conservan siempre
 const STORE_HISTORY_DAYS = 30;           // y, además, la última de cada día durante este tiempo
 
@@ -1171,6 +1171,14 @@ async function handleMiembros(request, env, url) {
     await db.prepare("UPDATE miembros SET token_hash = ?, usado = ? WHERE id = ?").bind(await hashToken(token), Date.now(), yo.id).run();
     return json({ token });
   }
+  // Lo suyo: si le han dejado la IA de casa, con qué tope y cuánto lleva (para activarla sola).
+  if (url.pathname === "/miembros/yo" && request.method === "GET") {
+    if (yo.rol !== "miembro") return json({ rol: "dueno" });
+    const m = await db.prepare("SELECT nombre, ia, ia_tope FROM miembros WHERE id = ?").bind(yo.id).first();
+    await iaUsoInit(db);
+    const u = await db.prepare("SELECT n, coste FROM ia_uso WHERE k = ? AND mes = ?").bind(yo.k, mesActual()).first();
+    return json({ rol: "miembro", nombre: m?.nombre || "", ia: !!m?.ia, iaTope: m?.ia_tope || 300, iaUso: u || { n: 0, coste: 0 }, iaServidor: !!env.UPSTREAM_KEY });
+  }
   if (yo.rol !== "dueno") return json({ error: "Solo quien instaló el servidor puede gestionar las personas." }, 403);
   if (request.method === "GET") {
     const rs = await db.prepare("SELECT id, nombre, creado, usado, ia, ia_tope FROM miembros ORDER BY creado").all();
@@ -1204,9 +1212,12 @@ async function handleMiembros(request, env, url) {
     if (!/^[0-9a-f]{16}$/.test(id)) return json({ error: "Falta la persona." }, 400);
     const k = "m-" + id;
     await storeInit(db); await inboxInit(db); await preciosInit(db); await iaUsoInit(db);
+    await db.prepare("CREATE TABLE IF NOT EXISTS bank_owner (session TEXT PRIMARY KEY, k TEXT NOT NULL, at INTEGER NOT NULL)").run();
     await db.batch([
       db.prepare("DELETE FROM miembros WHERE id = ?").bind(id),
       db.prepare("DELETE FROM ia_uso WHERE k = ?").bind(k),
+      // Sus conexiones bancarias quedan libres: si vuelve con otra invitación, las recupera.
+      db.prepare("DELETE FROM bank_owner WHERE k = ?").bind(k),
       db.prepare("DELETE FROM store WHERE k = ?").bind(k),
       db.prepare("DELETE FROM store_history WHERE k = ?").bind(k),
       db.prepare("DELETE FROM inbox WHERE k = ?").bind(k),
@@ -1326,7 +1337,7 @@ export default {
     if (url.pathname === "/version") {
       return new Response(JSON.stringify({ version: BACKEND_VERSION, rasgos: BACKEND_RASGOS }), { status: 200, headers: { ...corsFor(request, env, "GET, OPTIONS"), "Content-Type": "application/json" } });
     }
-    if (url.pathname === "/miembros" || url.pathname === "/miembros/renovar") {
+    if (url.pathname === "/miembros" || url.pathname === "/miembros/renovar" || url.pathname === "/miembros/yo") {
       try { return await handleMiembros(request, env, url); }
       catch (e) { return new Response(JSON.stringify({ error: "Error en personas: " + (e && e.message ? e.message : e) }), { status: 500, headers: { ...corsFor(request, env, "GET, POST, DELETE, OPTIONS"), "Content-Type": "application/json" } }); }
     }
