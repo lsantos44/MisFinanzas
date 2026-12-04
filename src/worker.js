@@ -220,7 +220,13 @@ function mapEbTransaction(tx, uid) {
   // Saldo tras el movimiento, si el banco lo da: permite saber el saldo al día sin pedir /balances.
   const bat = tx.balance_after_transaction && tx.balance_after_transaction.balance_amount;
   const saldo = bat && bat.amount != null && isFinite(Number(bat.amount)) ? Number(bat.amount) : undefined;
-  return { bankId, hasId: !!ref, date, amount, currency: tx.transaction_amount && tx.transaction_amount.currency, concept, ...(saldo !== undefined ? { saldo } : {}) };
+  // La cuenta de la contraparte (IBAN) dice a dónde va el dinero mejor que el nombre: tus
+  // traspasos y lo que mandas al bróker llevan tu propio nombre. Y el concepto que escribiste
+  // en la transferencia («aportación fondos») se perdía si el banco daba nombre.
+  const cpAcc = tx.credit_debit_indicator === "DBIT" ? tx.creditor_account : tx.debtor_account;
+  const cpIban = cpAcc && typeof cpAcc.iban === "string" ? cpAcc.iban.replace(/\s+/g, "").toUpperCase().slice(0, 34) : "";
+  const detalle = cpName && remit ? remit.toString().replace(/\s+/g, " ").trim().slice(0, 140) : "";
+  return { bankId, hasId: !!ref, date, amount, currency: tx.transaction_amount && tx.transaction_amount.currency, concept, ...(saldo !== undefined ? { saldo } : {}), ...(cpIban ? { cpIban } : {}), ...(detalle && detalle !== concept ? { detalle } : {}) };
 }
 
 // Baja los movimientos de una cuenta para UNA ventana de fechas (paginando con continuation_key).
@@ -649,9 +655,9 @@ async function handleBank(request, env, url) {
    ============================================================ */
 // D1 no admite filas de más de ~2 MB: por encima, el guardado fallaba con un 500 genérico.
 const STORE_MAX_BYTES = 1900000;
-const BACKEND_VERSION = "2026-12-05";
+const BACKEND_VERSION = "2026-12-06";
 // Capacidades que la app comprueba para avisar de que conviene actualizar el servidor.
-const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros", "banco-por-persona", "freno-contrasenas", "banco-inicio", "cambio-contrasena", "invitacion-caduca", "ia-compartida", "miembro-yo"];
+const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros", "banco-por-persona", "freno-contrasenas", "banco-inicio", "cambio-contrasena", "invitacion-caduca", "ia-compartida", "miembro-yo", "contraparte"];
 const STORE_HISTORY = 10;                // versiones recientes que se conservan siempre
 const STORE_HISTORY_DAYS = 30;           // y, además, la última de cada día durante este tiempo
 
