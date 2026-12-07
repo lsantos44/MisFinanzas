@@ -96,6 +96,19 @@ async function miembrosInit(db) {
   await db.prepare("CREATE TABLE IF NOT EXISTS miembros (id TEXT PRIMARY KEY, nombre TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, creado INTEGER NOT NULL, usado INTEGER)").run();
   // Columnas añadidas después: la IA compartida (permiso y tope de peticiones al mes).
   for (const col of ["ia INTEGER NOT NULL DEFAULT 0", "ia_tope INTEGER"]) { try { await db.prepare(`ALTER TABLE miembros ADD COLUMN ${col}`).run(); } catch { /* ya está */ } }
+  await db.prepare("CREATE TABLE IF NOT EXISTS casa_ajustes (clave TEXT PRIMARY KEY, valor TEXT NOT NULL)").run();
+}
+/* El modelo de IA que usan las personas de casa con tu IA: el que fijes en IA_MODELO_CASA o, si
+   no, el mismo que usas tú (la app del dueño lo manda al servidor cuando lo cambia). */
+const MODELO_VALIDO = /^[A-Za-z0-9][A-Za-z0-9._\-/:]{1,99}$/;
+async function modeloCasa(env) {
+  if (env.IA_MODELO_CASA) return env.IA_MODELO_CASA;
+  if (!env.DB) return null;
+  try {
+    await miembrosInit(env.DB);
+    const r = await env.DB.prepare("SELECT valor FROM casa_ajustes WHERE clave = 'ia_modelo'").first();
+    return r && MODELO_VALIDO.test(r.valor) ? r.valor : null;
+  } catch { return null; }
 }
 /* Uso de la IA del dueño por cada persona, por mes: peticiones y coste (si el proveedor lo da). */
 const mesActual = () => new Date().toISOString().slice(0, 7);
@@ -655,9 +668,9 @@ async function handleBank(request, env, url) {
    ============================================================ */
 // D1 no admite filas de más de ~2 MB: por encima, el guardado fallaba con un 500 genérico.
 const STORE_MAX_BYTES = 1900000;
-const BACKEND_VERSION = "2026-12-06";
+const BACKEND_VERSION = "2026-12-07";
 // Capacidades que la app comprueba para avisar de que conviene actualizar el servidor.
-const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros", "banco-por-persona", "freno-contrasenas", "banco-inicio", "cambio-contrasena", "invitacion-caduca", "ia-compartida", "miembro-yo", "contraparte"];
+const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros", "banco-por-persona", "freno-contrasenas", "banco-inicio", "cambio-contrasena", "invitacion-caduca", "ia-compartida", "miembro-yo", "contraparte", "ia-modelo-casa"];
 const STORE_HISTORY = 10;                // versiones recientes que se conservan siempre
 const STORE_HISTORY_DAYS = 30;           // y, además, la última de cada día durante este tiempo
 
@@ -979,8 +992,8 @@ async function handleAI(request, env) {
   for (const campo of ["max_tokens", "max_completion_tokens"]) if (typeof peticion[campo] !== "number" || peticion[campo] > AI_MAX_TOKENS) peticion[campo] = AI_MAX_TOKENS;
   // OpenRouter devuelve el coste de cada respuesta si se le pide: así se puede enseñar el gasto.
   if (/openrouter\.ai/.test(base)) peticion.usage = { ...(peticion.usage || {}), include: true };
-  // A una invitada, el modelo lo elige el dueño si quiere (IA_MODELO_CASA): paga él.
-  if (socio && env.IA_MODELO_CASA) peticion.model = env.IA_MODELO_CASA;
+  // A una invitada, el modelo lo elige el dueño (IA_MODELO_CASA o el suyo propio): paga él.
+  if (socio) { const modelo = await modeloCasa(env); if (modelo) peticion.model = modelo; }
   delete peticion.max_completion_tokens;
   let upstream;
   try {
@@ -1160,7 +1173,7 @@ async function resolverCotizacion({ isin, nombre, tipo, ticker = "", bolsa = "" 
    aleatoria que se devuelve UNA vez (aquí solo se guarda su hash). Quitar a alguien borra todo lo
    suyo de este servidor: copia, historial, bandeja, registro y precios que seguía. */
 async function handleMiembros(request, env, url) {
-  const cors = corsFor(request, env, "GET, POST, PATCH, DELETE, OPTIONS");
+  const cors = corsFor(request, env, "GET, POST, PUT, PATCH, DELETE, OPTIONS");
   const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { ...cors, "Content-Type": "application/json; charset=utf-8" } });
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
   const yo = await quien(request, env);
@@ -1183,15 +1196,24 @@ async function handleMiembros(request, env, url) {
     const m = await db.prepare("SELECT nombre, ia, ia_tope FROM miembros WHERE id = ?").bind(yo.id).first();
     await iaUsoInit(db);
     const u = await db.prepare("SELECT n, coste FROM ia_uso WHERE k = ? AND mes = ?").bind(yo.k, mesActual()).first();
-    return json({ rol: "miembro", nombre: m?.nombre || "", ia: !!m?.ia, iaTope: m?.ia_tope || 300, iaUso: u || { n: 0, coste: 0 }, iaServidor: !!env.UPSTREAM_KEY });
+    return json({ rol: "miembro", nombre: m?.nombre || "", ia: !!m?.ia, iaTope: m?.ia_tope || 300, iaUso: u || { n: 0, coste: 0 }, iaServidor: !!env.UPSTREAM_KEY, iaModelo: await modeloCasa(env) });
   }
   if (yo.rol !== "dueno") return json({ error: "Solo quien instaló el servidor puede gestionar las personas." }, 403);
+  // El dueño dice qué modelo usa él, para que las personas de casa usen el mismo.
+  if (url.pathname === "/miembros/ia-modelo" && request.method === "PUT") {
+    const body = await request.json().catch(() => ({}));
+    const modelo = String(body.modelo || "").trim();
+    if (!modelo) await db.prepare("DELETE FROM casa_ajustes WHERE clave = 'ia_modelo'").run();
+    else if (!MODELO_VALIDO.test(modelo)) return json({ error: "Modelo no válido." }, 400);
+    else await db.prepare("INSERT INTO casa_ajustes (clave, valor) VALUES ('ia_modelo', ?) ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor").bind(modelo).run();
+    return json({ ok: true, iaModelo: await modeloCasa(env) });
+  }
   if (request.method === "GET") {
     const rs = await db.prepare("SELECT id, nombre, creado, usado, ia, ia_tope FROM miembros ORDER BY creado").all();
     await iaUsoInit(db);
     const uso = await db.prepare("SELECT k, n, coste FROM ia_uso WHERE mes = ?").bind(mesActual()).all();
     const usoDe = Object.fromEntries((uso.results || []).map((u) => [u.k, u]));
-    return json({ iaServidor: !!env.UPSTREAM_KEY, usoDueno: usoDe[yo.k] || null, miembros: (rs.results || []).map((x) => ({ id: x.id, nombre: x.nombre, creado: x.creado, usado: x.usado, caducada: x.usado == null && Date.now() - x.creado > INVITACION_MS, ia: !!x.ia, iaTope: x.ia_tope || 300, iaUso: usoDe["m-" + x.id] || { n: 0, coste: 0 } })) });
+    return json({ iaServidor: !!env.UPSTREAM_KEY, iaModelo: await modeloCasa(env), usoDueno: usoDe[yo.k] || null, miembros: (rs.results || []).map((x) => ({ id: x.id, nombre: x.nombre, creado: x.creado, usado: x.usado, caducada: x.usado == null && Date.now() - x.creado > INVITACION_MS, ia: !!x.ia, iaTope: x.ia_tope || 300, iaUso: usoDe["m-" + x.id] || { n: 0, coste: 0 } })) });
   }
   if (request.method === "POST") {
     const body = await request.json().catch(() => ({}));
@@ -1343,7 +1365,7 @@ export default {
     if (url.pathname === "/version") {
       return new Response(JSON.stringify({ version: BACKEND_VERSION, rasgos: BACKEND_RASGOS }), { status: 200, headers: { ...corsFor(request, env, "GET, OPTIONS"), "Content-Type": "application/json" } });
     }
-    if (url.pathname === "/miembros" || url.pathname === "/miembros/renovar" || url.pathname === "/miembros/yo") {
+    if (url.pathname === "/miembros" || url.pathname === "/miembros/renovar" || url.pathname === "/miembros/yo" || url.pathname === "/miembros/ia-modelo") {
       try { return await handleMiembros(request, env, url); }
       catch (e) { return new Response(JSON.stringify({ error: "Error en personas: " + (e && e.message ? e.message : e) }), { status: 500, headers: { ...corsFor(request, env, "GET, POST, DELETE, OPTIONS"), "Content-Type": "application/json" } }); }
     }
