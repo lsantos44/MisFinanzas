@@ -220,3 +220,23 @@ test("la IA de casa usa el mismo modelo que el dueño", async () => {
     assert.equal(modelos.at(-1), "fijo/casa");
   } finally { globalThis.fetch = fetchReal; }
 });
+
+test("saldo de OpenRouter de la clave del servidor: solo para el dueño", async () => {
+  const env = { ...entorno(), UPSTREAM_BASE: "https://openrouter.ai/api/v1" };
+  const fetchReal = globalThis.fetch;
+  globalThis.fetch = async (u, init) => {
+    const s = String(u);
+    if (s.endsWith("/credits")) return new Response(JSON.stringify({ data: { total_credits: 20, total_usage: 11.5 } }), { status: 200 });
+    if (s.endsWith("/key")) return new Response(JSON.stringify({ data: { usage: 11.5, usage_daily: 0.1, usage_weekly: 0.4, usage_monthly: 1.2, limit: null } }), { status: 200 });
+    return fetchReal(u, init);
+  };
+  try {
+    const r = await pide(env, "/ia/saldo", { token: DUENO });
+    assert.equal(r.status, 200);
+    const d = await r.json();
+    assert.equal(d.saldo, 8.5); assert.equal(d.mes, 1.2);
+    const { token } = await (await pide(env, "/miembros", { token: DUENO, method: "POST", body: { nombre: "Ana" } })).json();
+    assert.equal((await pide(env, "/ia/saldo", { token })).status, 403);
+    assert.equal((await pide(env, "/ia/saldo")).status, 401);
+  } finally { globalThis.fetch = fetchReal; }
+});
