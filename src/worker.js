@@ -215,6 +215,17 @@ function fnv1a(str) {
   return h.toString(16).padStart(8, "0");
 }
 
+/* Huella estable de cada cuenta. El uid de una cuenta cambia en cada conexión (sesión); la huella
+   (`identification_hash` de Enable Banking) es la misma siempre. Con ella la app sabe que los
+   movimientos de una conexión nueva son de la misma cuenta y no los mete otra vez. */
+function huellasCuentas(sess) {
+  const m = new Map();
+  const poner = (uid, h) => { if (uid && h && !m.has(uid)) m.set(uid, String(h).slice(0, 40)); };
+  for (const a of (Array.isArray(sess && sess.accounts_data) ? sess.accounts_data : [])) if (a) poner(a.uid, a.identification_hash);
+  for (const a of (Array.isArray(sess && sess.accounts) ? sess.accounts : [])) if (a && typeof a === "object") poner(a.uid, a.identification_hash);
+  return m;
+}
+
 // Convierte una transacción de Enable Banking al esquema de la app.
 function mapEbTransaction(tx, uid) {
   const amt = parseFloat((tx.transaction_amount && tx.transaction_amount.amount) || "0") || 0;
@@ -347,6 +358,7 @@ async function handleBank(request, env, url) {
     // Filtro opcional por cuenta: ?account=<uid> trae SOLO esa cuenta (para no mezclar cuentas).
     const wantUid = url.searchParams.get("account") || null;
     const uids = (sess.accounts || []).map((a) => (typeof a === "string" ? a : (a && a.uid))).filter(Boolean).filter((u) => !wantUid || u === wantUid);
+    const huellas = huellasCuentas(sess);
     const movements = [];
     const errors = [];
     let noId = 0; // movimientos a los que el banco no ha dado referencia (clave fabricada)
@@ -360,6 +372,7 @@ async function handleBank(request, env, url) {
         const seen = new Map();
         for (const t of txs) if (t.status === "BOOK") {
           const m = mapEbTransaction(t, uid); m.accountUid = uid;
+          if (huellas.has(uid)) m.cuenta = huellas.get(uid);
           if (!m.hasId) { const n = (seen.get(m.bankId) || 0) + 1; seen.set(m.bankId, n); if (n > 1) m.bankId += "#" + n; noId++; }
           movements.push(m);
         }
@@ -668,9 +681,9 @@ async function handleBank(request, env, url) {
    ============================================================ */
 // D1 no admite filas de más de ~2 MB: por encima, el guardado fallaba con un 500 genérico.
 const STORE_MAX_BYTES = 1900000;
-const BACKEND_VERSION = "2026-12-07";
+const BACKEND_VERSION = "2026-12-08";
 // Capacidades que la app comprueba para avisar de que conviene actualizar el servidor.
-const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros", "banco-por-persona", "freno-contrasenas", "banco-inicio", "cambio-contrasena", "invitacion-caduca", "ia-compartida", "miembro-yo", "contraparte", "ia-modelo-casa"];
+const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros", "banco-por-persona", "freno-contrasenas", "banco-inicio", "cambio-contrasena", "invitacion-caduca", "ia-compartida", "miembro-yo", "contraparte", "ia-modelo-casa", "huella-cuenta"];
 const STORE_HISTORY = 10;                // versiones recientes que se conservan siempre
 const STORE_HISTORY_DAYS = 30;           // y, además, la última de cada día durante este tiempo
 
@@ -784,6 +797,7 @@ async function refreshInbox(env, origen = "cron", soloK = null) {
         const sess = await sr.json();
         const uids = (sess.accounts || []).map((a) => (typeof a === "string" ? a : (a && a.uid))).filter(Boolean)
           .filter((u) => !c.accountUid || u === c.accountUid);
+        const huellas = huellasCuentas(sess);
         const budget = { left: 20 };
         for (const uid of uids) {
           mio.cuentas++;
@@ -792,6 +806,7 @@ async function refreshInbox(env, origen = "cron", soloK = null) {
           for (const t of txs) {
             if (t.status !== "BOOK") continue;
             const m = mapEbTransaction(t, uid); m.accountUid = uid;
+            if (huellas.has(uid)) m.cuenta = huellas.get(uid);
             // La clave primaria (k, bank_id) hace que reejecutar el cron no duplique nada.
             stmts.push(db.prepare("INSERT OR IGNORE INTO inbox (k, bank_id, mov, fetched_at) VALUES (?, ?, ?, ?)")
               .bind(row.k, String(m.bankId), JSON.stringify({ ...m, _origen: c.aspsp || "Banco" }), Date.now()));

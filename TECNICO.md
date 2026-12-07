@@ -61,7 +61,7 @@ Aquí solo se guarda el hash de la contraseña de cada persona. Su espacio es `m
 
 Las tablas se crean con `CREATE TABLE IF NOT EXISTS` en cada petición: desplegar no exige migraciones.
 
-Cada movimiento del banco llega con `concept` (el nombre de la contraparte o, si no hay, el texto de la transferencia) y, cuando el banco los da, `cpIban` (la cuenta de la contraparte, sin espacios) y `detalle` (el texto de la transferencia cuando `concept` ya es el nombre). La app usa `cpIban` para reconocer tus traspasos entre cuentas y a dónde va cada transferencia aunque lleve tu propio nombre.
+Cada movimiento del banco llega con `concept` (el nombre de la contraparte o, si no hay, el texto de la transferencia) y, cuando el banco los da, `cpIban` (la cuenta de la contraparte, sin espacios) y `detalle` (el texto de la transferencia cuando `concept` ya es el nombre). La app usa `cpIban` para reconocer tus traspasos entre cuentas y a dónde va cada transferencia aunque lleve tu propio nombre. También llevan `cuenta`, la huella estable de la cuenta (`identification_hash` de Enable Banking): el `accountUid` cambia en cada conexión y, sin una referencia fija del banco, la app no sabría que los movimientos de una conexión nueva ya los tenía.
 
 Tablas: `store` y `store_history` (la copia y sus 10 versiones anteriores), `inbox` (movimientos que el cron baja con la app cerrada), `inbox_log` (resultado de la última pasada del cron, que la app muestra en Ajustes → Banco) y `bank_seen` (cuándo se consultó por última vez cada sesión del banco). Esta última existe por el límite de PSD2 de 4 consultas diarias sin el usuario presente: el cron no consulta si la app lo hizo hace menos de 4 horas, ni insiste el día que el banco ya respondió 429.
 
