@@ -192,3 +192,31 @@ test("la invitada sabe si tiene la IA de casa; al quitarla, sus conexiones banca
   const otra = await (await pide(env, "/miembros", { token: DUENO, method: "POST", body: { nombre: "Ana" } })).json();
   assert.notEqual((await pide(env, "/bank/accounts?session=sesion-de-ana", { token: otra.token })).status, 403);
 });
+
+test("la IA de casa usa el mismo modelo que el dueño", async () => {
+  const env = { ...entorno(), UPSTREAM_BASE: "https://ia.test/api/v1" };
+  const fetchReal = globalThis.fetch;
+  const modelos = [];
+  globalThis.fetch = async (u, init) => {
+    if (!String(u).startsWith("https://ia.test/")) return fetchReal(u, init);
+    modelos.push(JSON.parse(init.body).model);
+    return new Response(JSON.stringify({ choices: [{ message: { content: "hola" } }] }), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+  try {
+    const { token, id } = await (await pide(env, "/miembros", { token: DUENO, method: "POST", body: { nombre: "Ana" } })).json();
+    await pide(env, "/miembros?id=" + id, { token: DUENO, method: "PATCH", body: { ia: true } });
+    const preguntar = () => pide(env, "/v1/chat/completions", { token, method: "POST", body: { model: "modelo/de-ella", messages: [] } });
+    await preguntar();
+    assert.equal(modelos.at(-1), "modelo/de-ella"); // sin modelo del dueño, el suyo
+    assert.equal((await pide(env, "/miembros/ia-modelo", { token, method: "PUT", body: { modelo: "otro/x" } })).status, 403); // ella no lo fija
+    assert.equal((await pide(env, "/miembros/ia-modelo", { token: DUENO, method: "PUT", body: { modelo: "nada válido" } })).status, 400);
+    assert.equal((await pide(env, "/miembros/ia-modelo", { token: DUENO, method: "PUT", body: { modelo: "proveedor/modelo-del-dueno" } })).status, 200);
+    await preguntar();
+    assert.equal(modelos.at(-1), "proveedor/modelo-del-dueno");
+    assert.equal((await (await pide(env, "/miembros/yo", { token })).json()).iaModelo, "proveedor/modelo-del-dueno");
+    assert.equal((await (await pide(env, "/miembros", { token: DUENO })).json()).iaModelo, "proveedor/modelo-del-dueno");
+    // IA_MODELO_CASA, si está, manda.
+    await pide({ ...env, IA_MODELO_CASA: "fijo/casa" }, "/v1/chat/completions", { token, method: "POST", body: { model: "x", messages: [] } });
+    assert.equal(modelos.at(-1), "fijo/casa");
+  } finally { globalThis.fetch = fetchReal; }
+});
