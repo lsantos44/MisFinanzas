@@ -681,9 +681,9 @@ async function handleBank(request, env, url) {
    ============================================================ */
 // D1 no admite filas de más de ~2 MB: por encima, el guardado fallaba con un 500 genérico.
 const STORE_MAX_BYTES = 1900000;
-const BACKEND_VERSION = "2026-12-08";
+const BACKEND_VERSION = "2026-12-09";
 // Capacidades que la app comprueba para avisar de que conviene actualizar el servidor.
-const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros", "banco-por-persona", "freno-contrasenas", "banco-inicio", "cambio-contrasena", "invitacion-caduca", "ia-compartida", "miembro-yo", "contraparte", "ia-modelo-casa", "huella-cuenta"];
+const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros", "banco-por-persona", "freno-contrasenas", "banco-inicio", "cambio-contrasena", "invitacion-caduca", "ia-compartida", "miembro-yo", "contraparte", "ia-modelo-casa", "huella-cuenta", "ia-saldo"];
 const STORE_HISTORY = 10;                // versiones recientes que se conservan siempre
 const STORE_HISTORY_DAYS = 30;           // y, además, la última de cada día durante este tiempo
 
@@ -975,6 +975,35 @@ async function handleStore(request, env, url) {
 
 /* ---------- Proxy de IA (rutas normales) ---------- */
 const AI_MAX_TOKENS = 8000;
+/* Saldo de OpenRouter de la clave del servidor (UPSTREAM_KEY). La clave no sale nunca del
+   servidor, así que la app no podía enseñar cuánto te queda si usas la IA a través de él.
+   Solo para el dueño: es su dinero. */
+async function handleIaSaldo(request, env) {
+  const cors = corsFor(request, env, "GET, OPTIONS");
+  const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { ...cors, "Content-Type": "application/json; charset=utf-8" } });
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+  if (request.method !== "GET") return json({ error: "Solo GET" }, 405);
+  const yo = await quien(request, env);
+  if (!yo) return json({ error: "No autorizado" }, 401);
+  if (yo.rol !== "dueno") return json({ error: "Solo quien instaló el servidor ve su saldo." }, 403);
+  if (!env.UPSTREAM_KEY) return json({ error: "El servidor no tiene clave de IA (secreto UPSTREAM_KEY)." }, 503);
+  const base = (env.UPSTREAM_BASE || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
+  if (!/openrouter\.ai/.test(base)) return json({ error: "El saldo solo se puede leer con OpenRouter." }, 400);
+  const h = { Authorization: "Bearer " + env.UPSTREAM_KEY };
+  const n = (x) => (typeof x === "number" && isFinite(x) ? x : null);
+  const out = {};
+  try {
+    const r = await fetch(base + "/credits", { headers: h });
+    if (r.ok) { const d = (await r.json())?.data || {}; if (n(d.total_credits) != null && n(d.total_usage) != null) { out.saldo = d.total_credits - d.total_usage; out.comprado = d.total_credits; } }
+  } catch { /* sin permiso para el saldo: queda el gasto de la clave */ }
+  try {
+    const r = await fetch(base + "/key", { headers: h });
+    if (r.ok) { const d = (await r.json())?.data || {}; Object.assign(out, { usado: n(d.usage), hoy: n(d.usage_daily), semana: n(d.usage_weekly), mes: n(d.usage_monthly), limite: n(d.limit), restante: n(d.limit_remaining) }); }
+    else if (out.saldo == null) return json({ error: r.status === 401 ? "OpenRouter no acepta la clave del servidor." : `OpenRouter respondió ${r.status}.` }, 502);
+  } catch (e) { if (out.saldo == null) return json({ error: "No se pudo contactar con OpenRouter: " + (e && e.message ? e.message : e) }, 502); }
+  return json(out);
+}
+
 async function handleAI(request, env) {
   const list = allowedOrigins(env);
   const origin = (request.headers.get("Origin") || "").replace(/\/+$/, "");
@@ -1396,6 +1425,7 @@ export default {
         return new Response(JSON.stringify({ error: "Error de almacenamiento: " + (e && e.message ? e.message : e) }), { status: 500, headers: { ...corsFor(request, env, "GET, PUT, DELETE, OPTIONS"), "Content-Type": "application/json" } });
       }
     }
+    if (url.pathname === "/ia/saldo") return handleIaSaldo(request, env);
     return handleAI(request, env);
   },
 };
