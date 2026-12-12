@@ -110,6 +110,16 @@ async function modeloCasa(env) {
     return r && MODELO_VALIDO.test(r.valor) ? r.valor : null;
   } catch { return null; }
 }
+/* El modelo económico del dueño para las tareas automáticas (clasificar, explicar el cierre). Una
+   invitada puede pedir ese o el principal; cualquier otro se cambia por el principal. */
+async function modeloAutoCasa(env) {
+  if (!env.DB) return null;
+  try {
+    await miembrosInit(env.DB);
+    const r = await env.DB.prepare("SELECT valor FROM casa_ajustes WHERE clave = 'ia_modelo_auto'").first();
+    return r && MODELO_VALIDO.test(r.valor) ? r.valor : null;
+  } catch { return null; }
+}
 /* Uso de la IA del dueño por cada persona, por mes: peticiones y coste (si el proveedor lo da). */
 const mesActual = () => new Date().toISOString().slice(0, 7);
 async function iaUsoInit(db) {
@@ -681,9 +691,9 @@ async function handleBank(request, env, url) {
    ============================================================ */
 // D1 no admite filas de más de ~2 MB: por encima, el guardado fallaba con un 500 genérico.
 const STORE_MAX_BYTES = 1900000;
-const BACKEND_VERSION = "2026-12-09";
+const BACKEND_VERSION = "2026-12-12";
 // Capacidades que la app comprueba para avisar de que conviene actualizar el servidor.
-const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros", "banco-por-persona", "freno-contrasenas", "banco-inicio", "cambio-contrasena", "invitacion-caduca", "ia-compartida", "miembro-yo", "contraparte", "ia-modelo-casa", "huella-cuenta", "ia-saldo"];
+const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros", "banco-por-persona", "freno-contrasenas", "banco-inicio", "cambio-contrasena", "invitacion-caduca", "ia-compartida", "miembro-yo", "contraparte", "ia-modelo-casa", "huella-cuenta", "ia-saldo", "ia-modelo-auto"];
 const STORE_HISTORY = 10;                // versiones recientes que se conservan siempre
 const STORE_HISTORY_DAYS = 30;           // y, además, la última de cada día durante este tiempo
 
@@ -1037,7 +1047,11 @@ async function handleAI(request, env) {
   // OpenRouter devuelve el coste de cada respuesta si se le pide: así se puede enseñar el gasto.
   if (/openrouter\.ai/.test(base)) peticion.usage = { ...(peticion.usage || {}), include: true };
   // A una invitada, el modelo lo elige el dueño (IA_MODELO_CASA o el suyo propio): paga él.
-  if (socio) { const modelo = await modeloCasa(env); if (modelo) peticion.model = modelo; }
+  if (socio) {
+    const modelo = await modeloCasa(env);
+    const auto = await modeloAutoCasa(env);
+    if (modelo && !(auto && peticion.model === auto)) peticion.model = modelo;
+  }
   delete peticion.max_completion_tokens;
   let upstream;
   try {
@@ -1240,7 +1254,7 @@ async function handleMiembros(request, env, url) {
     const m = await db.prepare("SELECT nombre, ia, ia_tope FROM miembros WHERE id = ?").bind(yo.id).first();
     await iaUsoInit(db);
     const u = await db.prepare("SELECT n, coste FROM ia_uso WHERE k = ? AND mes = ?").bind(yo.k, mesActual()).first();
-    return json({ rol: "miembro", nombre: m?.nombre || "", ia: !!m?.ia, iaTope: m?.ia_tope || 300, iaUso: u || { n: 0, coste: 0 }, iaServidor: !!env.UPSTREAM_KEY, iaModelo: await modeloCasa(env) });
+    return json({ rol: "miembro", nombre: m?.nombre || "", ia: !!m?.ia, iaTope: m?.ia_tope || 300, iaUso: u || { n: 0, coste: 0 }, iaServidor: !!env.UPSTREAM_KEY, iaModelo: await modeloCasa(env), iaModeloAuto: (await modeloAutoCasa(env)) || "" });
   }
   if (yo.rol !== "dueno") return json({ error: "Solo quien instaló el servidor puede gestionar las personas." }, 403);
   // El dueño dice qué modelo usa él, para que las personas de casa usen el mismo.
@@ -1250,7 +1264,14 @@ async function handleMiembros(request, env, url) {
     if (!modelo) await db.prepare("DELETE FROM casa_ajustes WHERE clave = 'ia_modelo'").run();
     else if (!MODELO_VALIDO.test(modelo)) return json({ error: "Modelo no válido." }, 400);
     else await db.prepare("INSERT INTO casa_ajustes (clave, valor) VALUES ('ia_modelo', ?) ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor").bind(modelo).run();
-    return json({ ok: true, iaModelo: await modeloCasa(env) });
+    // El económico, solo si viene (las apps de antes no lo mandan): "" lo quita.
+    if (typeof body.modeloAuto === "string") {
+      const auto = body.modeloAuto.trim();
+      if (!auto) await db.prepare("DELETE FROM casa_ajustes WHERE clave = 'ia_modelo_auto'").run();
+      else if (!MODELO_VALIDO.test(auto)) return json({ error: "Modelo no válido." }, 400);
+      else await db.prepare("INSERT INTO casa_ajustes (clave, valor) VALUES ('ia_modelo_auto', ?) ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor").bind(auto).run();
+    }
+    return json({ ok: true, iaModelo: await modeloCasa(env), iaModeloAuto: (await modeloAutoCasa(env)) || "" });
   }
   if (request.method === "GET") {
     const rs = await db.prepare("SELECT id, nombre, creado, usado, ia, ia_tope FROM miembros ORDER BY creado").all();

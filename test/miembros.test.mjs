@@ -215,6 +215,20 @@ test("la IA de casa usa el mismo modelo que el dueño", async () => {
     assert.equal(modelos.at(-1), "proveedor/modelo-del-dueno");
     assert.equal((await (await pide(env, "/miembros/yo", { token })).json()).iaModelo, "proveedor/modelo-del-dueno");
     assert.equal((await (await pide(env, "/miembros", { token: DUENO })).json()).iaModelo, "proveedor/modelo-del-dueno");
+    // El económico del dueño para las tareas automáticas: ella puede pedir ese; otro cualquiera, no.
+    assert.equal((await pide(env, "/miembros/ia-modelo", { token: DUENO, method: "PUT", body: { modelo: "proveedor/modelo-del-dueno", modeloAuto: "barato/auto" } })).status, 200);
+    assert.equal((await (await pide(env, "/miembros/yo", { token })).json()).iaModeloAuto, "barato/auto");
+    await pide(env, "/v1/chat/completions", { token, method: "POST", body: { model: "barato/auto", messages: [] } });
+    assert.equal(modelos.at(-1), "barato/auto");
+    await preguntar();
+    assert.equal(modelos.at(-1), "proveedor/modelo-del-dueno");
+    // Sin `modeloAuto` (apps de antes) se queda como estaba; con "" se quita.
+    await pide(env, "/miembros/ia-modelo", { token: DUENO, method: "PUT", body: { modelo: "proveedor/modelo-del-dueno" } });
+    assert.equal((await (await pide(env, "/miembros/yo", { token })).json()).iaModeloAuto, "barato/auto");
+    await pide(env, "/miembros/ia-modelo", { token: DUENO, method: "PUT", body: { modelo: "proveedor/modelo-del-dueno", modeloAuto: "" } });
+    assert.equal((await (await pide(env, "/miembros/yo", { token })).json()).iaModeloAuto, "");
+    await pide(env, "/v1/chat/completions", { token, method: "POST", body: { model: "barato/auto", messages: [] } });
+    assert.equal(modelos.at(-1), "proveedor/modelo-del-dueno");
     // IA_MODELO_CASA, si está, manda.
     await pide({ ...env, IA_MODELO_CASA: "fijo/casa" }, "/v1/chat/completions", { token, method: "POST", body: { model: "x", messages: [] } });
     assert.equal(modelos.at(-1), "fijo/casa");
