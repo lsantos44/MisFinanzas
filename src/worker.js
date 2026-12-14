@@ -1420,6 +1420,31 @@ export default {
     if (hora >= 20 || hora < 8) ctx.waitUntil(refreshPrecios(env).catch(() => {}));
   },
   async fetch(request, env) {
+    return conCabeceras(await servidor.fetch(request, env));
+  },
+};
+
+/* Cabeceras de seguridad en TODAS las respuestas del servidor. Las páginas de error del banco
+   enseñan lo que respondió Enable Banking: sin esto se podían incrustar en otra web y el
+   navegador podía tratar un JSON como si fuera otra cosa. Ninguna página del servidor necesita
+   scripts, así que la CSP no deja ejecutar ninguno aunque algo se colara en el HTML. */
+const CABECERAS_SEGURIDAD = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  "Strict-Transport-Security": "max-age=31536000",
+  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+};
+function conCabeceras(resp) {
+  // Response.redirect devuelve cabeceras inmutables: se copia la respuesta para poder tocarlas.
+  const r = new Response(resp.body, resp);
+  for (const [k, v] of Object.entries(CABECERAS_SEGURIDAD)) if (!r.headers.has(k)) r.headers.set(k, v);
+  return r;
+}
+
+// Las rutas del servidor (las envuelve el fetch de arriba).
+const servidor = {
+  async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname.startsWith("/bank/")) {
       try { return await handleBank(request, env, url); }
