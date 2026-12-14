@@ -127,12 +127,24 @@ async function iaUsoInit(db) {
 }
 const hexDe = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 async function hashToken(t) { return hexDe(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("miembro:" + t))); }
-async function quien(request, env) {
+// Una petición puede preguntar varias veces quién es (las rutas del banco lo hacen): se resuelve una.
+const quienes = new WeakMap();
+function quien(request, env) {
+  if (!quienes.has(request)) quienes.set(request, quienDe(request, env));
+  return quienes.get(request);
+}
+async function quienDe(request, env) {
   if (!env.PROXY_TOKEN) return null;
   if (await bloqueada(request, env)) return null;
-  if (await esDueno(request, env)) { const k = await storeKey(env); await migrarDueno(env, k); return { rol: "dueno", k }; }
+  if (await esDueno(request, env)) {
+    const k = await storeKey(env); await migrarDueno(env, k);
+    const yo = { rol: "dueno", k };
+    await anotarAcceso(request, env, yo);
+    return yo;
+  }
   const m = /^Bearer\s+(.+)$/.exec(request.headers.get("Authorization") || "");
   if (!m || !env.DB || m[1].length < 20) { await anotarFallo(request, env); return null; }
+  if (m[1].startsWith("d1.")) return dispositivoDe(request, env, m[1]);
   await miembrosInit(env.DB);
   const row = await env.DB.prepare("SELECT id, creado, usado FROM miembros WHERE token_hash = ?").bind(await hashToken(m[1])).first();
   if (!row) { await anotarFallo(request, env); return null; }
@@ -141,10 +153,144 @@ async function quien(request, env) {
   if (row.usado == null && Date.now() - row.creado > INVITACION_MS) return null;
   // Último uso, como mucho una vez por hora (para enseñarlo al dueño sin escribir en cada petición).
   try { await env.DB.prepare("UPDATE miembros SET usado = ? WHERE id = ? AND (usado IS NULL OR usado < ?)").bind(Date.now(), row.id, Date.now() - 3600000).run(); } catch { /* no importa */ }
-  return { rol: "miembro", id: row.id, k: "m-" + row.id };
+  const yo = { rol: "miembro", id: row.id, k: "m-" + row.id };
+  await anotarAcceso(request, env, yo);
+  return yo;
 }
 const INVITACION_MS = 72 * 3600000;
 async function autorizado(request, env) { return !!(await quien(request, env)); }
+
+/* ---------- Dispositivos y registro de accesos ----------
+   Cada dispositivo de la app tiene su propia llave (d1.…), que consigue UNA vez con la contraseña
+   del servidor. Desde ahí la app ya no usa la contraseña: si pierdes un móvil, retiras solo su
+   llave y los demás siguen igual. La contraseña solo sirve para dar de alta dispositivos nuevos, y
+   cada alta aparece en «Accesos» de tus otros dispositivos.
+
+   La app guarda la contraseña cifrada con una llave que solo le da este servidor (`llave`): al
+   retirar un dispositivo esa llave se borra aquí, y lo que quede en él ya no se puede descifrar.
+
+   Los accesos con la contraseña directamente (una app antigua, un script, alguien que la tenga)
+   también se apuntan: qué equipo, desde qué país y ciudad (lo que dice Cloudflare) y cuándo. */
+const TOQUE_MS = 5 * 60000; // como mucho una escritura cada 5 minutos por dispositivo
+const MAX_DISPOSITIVOS = 30;
+async function accesosInit(db) {
+  await db.prepare(`CREATE TABLE IF NOT EXISTS accesos (id TEXT PRIMARY KEY, k TEXT NOT NULL, tipo TEXT NOT NULL,
+    token_hash TEXT UNIQUE, llave TEXT, miembro TEXT, nombre TEXT, pais TEXT, ciudad TEXT,
+    creado INTEGER NOT NULL, ultimo INTEGER NOT NULL, revocado INTEGER NOT NULL DEFAULT 0)`).run();
+  await db.prepare("CREATE INDEX IF NOT EXISTS accesos_k ON accesos (k)").run();
+}
+const hashDisp = async (t) => hexDe(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("dispositivo:" + t)));
+const lugar = (request) => ({ pais: String(request.cf?.country || "").slice(0, 8), ciudad: String(request.cf?.city || "").slice(0, 60) });
+// Nombre legible del equipo a partir del navegador (el mismo criterio que la app).
+function equipoDe(ua) {
+  ua = String(ua || "");
+  if (!/Mozilla\//.test(ua)) return "Programa (" + (ua.split(/[\s/]/)[0] || "sin nombre").slice(0, 30) + ")";
+  const equipo = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android" : /Mac OS X/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : "Ordenador";
+  const nav = /Edg\//.test(ua) ? "Edge" : /CriOS|Chrome/.test(ua) ? "Chrome" : /FxiOS|Firefox/.test(ua) ? "Firefox" : /Safari/.test(ua) ? "Safari" : "navegador";
+  return `${equipo} · ${nav}`;
+}
+// Por qué no vale una llave: la app lo distingue (retirada → borra lo de ese dispositivo;
+// caducada → hay que volver a entrar, sin borrar nada).
+const motivos = new WeakMap();
+async function dispositivoDe(request, env, token) {
+  await accesosInit(env.DB);
+  const row = await env.DB.prepare("SELECT id, k, miembro, revocado, ultimo, pais FROM accesos WHERE token_hash = ? AND tipo = 'dispositivo'").bind(await hashDisp(token)).first();
+  if (!row) { await anotarFallo(request, env); return null; }
+  if (row.revocado) { motivos.set(request, "retirado"); return null; }
+  let yo;
+  if (row.miembro) {
+    await miembrosInit(env.DB);
+    if (!(await env.DB.prepare("SELECT id FROM miembros WHERE id = ?").bind(row.miembro).first())) { motivos.set(request, "retirado"); return null; }
+    yo = { rol: "miembro", id: row.miembro, k: "m-" + row.miembro };
+  } else {
+    // Con la contraseña del servidor cambiada, las llaves de antes dejan de valer (como antes).
+    const k = await storeKey(env);
+    if (row.k !== k) { motivos.set(request, "caducado"); return null; }
+    yo = { rol: "dueno", k };
+  }
+  yo.disp = row.id;
+  const { pais, ciudad } = lugar(request);
+  if (Date.now() - row.ultimo > TOQUE_MS || (pais && pais !== row.pais)) {
+    try { await env.DB.prepare("UPDATE accesos SET ultimo = ?, pais = ?, ciudad = ? WHERE id = ?").bind(Date.now(), pais || row.pais, ciudad, row.id).run(); } catch { /* no importa */ }
+  }
+  return yo;
+}
+async function idContrasena(request, yo) {
+  const { pais } = lugar(request);
+  return "c" + hexDe(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${yo.k}|${equipoDe(request.headers.get("User-Agent"))}|${pais}`))).slice(0, 15);
+}
+const tocados = new Map(); // por instancia del Worker: no escribir en cada petición
+async function anotarAcceso(request, env, yo) {
+  if (!env.DB) return;
+  try {
+    const id = await idContrasena(request, yo);
+    const ahora = Date.now();
+    if (ahora - (tocados.get(id) || 0) < TOQUE_MS) return;
+    tocados.set(id, ahora);
+    if (tocados.size > 500) tocados.clear();
+    const { pais, ciudad } = lugar(request);
+    await accesosInit(env.DB);
+    await env.DB.prepare(`INSERT INTO accesos (id, k, tipo, nombre, pais, ciudad, creado, ultimo) VALUES (?, ?, 'contrasena', ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET ultimo = excluded.ultimo, ciudad = excluded.ciudad`)
+      .bind(id, yo.k, equipoDe(request.headers.get("User-Agent")), pais, ciudad, ahora, ahora).run();
+  } catch { /* el registro no debe tumbar nada */ }
+}
+
+async function handleAccesos(request, env, url) {
+  const cors = corsFor(request, env, "GET, POST, DELETE, OPTIONS");
+  const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { ...cors, "Content-Type": "application/json; charset=utf-8" } });
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+  const yo = await quien(request, env);
+  if (!yo) return json({ error: "No autorizado" }, 401);
+  if (!env.DB) return json({ error: "Falta el binding D1 llamado DB." }, 503);
+  const db = env.DB;
+  await accesosInit(db);
+
+  // Alta de este dispositivo: con la contraseña (no con otra llave: una llave robada no fabrica más).
+  if (url.pathname === "/dispositivos/alta" && request.method === "POST") {
+    if (yo.disp) return json({ error: "Para añadir un dispositivo hace falta la contraseña del servidor." }, 403);
+    const body = await request.json().catch(() => ({}));
+    const nombre = String(body.nombre || "").trim().slice(0, 60) || equipoDe(request.headers.get("User-Agent"));
+    const n = await db.prepare("SELECT COUNT(*) AS n FROM accesos WHERE k = ? AND tipo = 'dispositivo' AND revocado = 0").bind(yo.k).first();
+    if (n && n.n >= MAX_DISPOSITIVOS) return json({ error: `Ya tienes ${MAX_DISPOSITIVOS} dispositivos: retira alguno en Ajustes → Accesos.` }, 400);
+    const id = hexDe(crypto.getRandomValues(new Uint8Array(8)));
+    const token = "d1." + b64urlBuf(crypto.getRandomValues(new Uint8Array(32)));
+    const llave = b64urlBuf(crypto.getRandomValues(new Uint8Array(32)));
+    const { pais, ciudad } = lugar(request);
+    const ahora = Date.now();
+    const cid = await idContrasena(request, yo);
+    tocados.delete(cid);
+    await db.batch([
+      db.prepare("INSERT INTO accesos (id, k, tipo, token_hash, llave, miembro, nombre, pais, ciudad, creado, ultimo) VALUES (?, ?, 'dispositivo', ?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(id, yo.k, await hashDisp(token), llave, yo.rol === "miembro" ? yo.id : null, nombre, pais, ciudad, ahora, ahora),
+      // La entrada con contraseña que acaba de hacer era este mismo dispositivo: no se lista aparte.
+      db.prepare("DELETE FROM accesos WHERE id = ? AND tipo = 'contrasena' AND creado > ?").bind(cid, ahora - 3600000),
+    ]);
+    return json({ id, token, llave });
+  }
+  // La llave con la que este dispositivo guarda cifrada tu contraseña (solo mientras no se retire).
+  if (url.pathname === "/dispositivos/llave" && request.method === "GET") {
+    if (!yo.disp) return json({ error: "Solo para dispositivos dados de alta." }, 400);
+    const r = await db.prepare("SELECT llave FROM accesos WHERE id = ?").bind(yo.disp).first();
+    return r && r.llave ? json({ llave: r.llave }) : json({ error: "Este dispositivo ya no tiene llave." }, 404);
+  }
+  if (url.pathname === "/accesos" && request.method === "GET") {
+    const viejo = Date.now() - 90 * 86400000;
+    await db.prepare("DELETE FROM accesos WHERE k = ? AND ultimo < ? AND (tipo = 'contrasena' OR revocado = 1)").bind(yo.k, viejo).run();
+    const rs = await db.prepare("SELECT id, tipo, nombre, pais, ciudad, creado, ultimo, revocado FROM accesos WHERE k = ? ORDER BY revocado, ultimo DESC LIMIT 60").bind(yo.k).all();
+    return json({ accesos: (rs.results || []).map((r) => ({ ...r, revocado: !!r.revocado, actual: r.id === yo.disp })) });
+  }
+  // Retirar un dispositivo (también este mismo) u olvidar un acceso con contraseña.
+  if (url.pathname === "/accesos" && request.method === "DELETE") {
+    const id = String(url.searchParams.get("id") || "");
+    const r = await db.prepare("SELECT tipo FROM accesos WHERE id = ? AND k = ?").bind(id, yo.k).first();
+    if (!r) return json({ error: "No encuentro ese acceso." }, 404);
+    if (r.tipo === "dispositivo") await db.prepare("UPDATE accesos SET revocado = 1, llave = NULL, ultimo = ? WHERE id = ?").bind(Date.now(), id).run();
+    else await db.prepare("DELETE FROM accesos WHERE id = ?").bind(id).run();
+    return json({ ok: true });
+  }
+  return json({ error: "Ruta no encontrada" }, 404);
+}
 
 /* Freno a quien intenta adivinar contraseñas: más de 30 fallos en una hora desde la misma IP y esa
    IP deja de poder probar hasta la hora siguiente (aunque acierte). Una persona que se equivoca
@@ -691,9 +837,9 @@ async function handleBank(request, env, url) {
    ============================================================ */
 // D1 no admite filas de más de ~2 MB: por encima, el guardado fallaba con un 500 genérico.
 const STORE_MAX_BYTES = 1900000;
-const BACKEND_VERSION = "2026-12-12";
+const BACKEND_VERSION = "2026-12-14";
 // Capacidades que la app comprueba para avisar de que conviene actualizar el servidor.
-const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros", "banco-por-persona", "freno-contrasenas", "banco-inicio", "cambio-contrasena", "invitacion-caduca", "ia-compartida", "miembro-yo", "contraparte", "ia-modelo-casa", "huella-cuenta", "ia-saldo", "ia-modelo-auto"];
+const BACKEND_RASGOS = ["nonce-banco", "borrar-servidor", "historial-30-dias", "saldo-contable", "saldo-por-movimiento", "permiso-180-dias", "inversiones", "inversiones-intradia", "miembros", "banco-por-persona", "freno-contrasenas", "banco-inicio", "cambio-contrasena", "invitacion-caduca", "ia-compartida", "miembro-yo", "contraparte", "ia-modelo-casa", "huella-cuenta", "ia-saldo", "ia-modelo-auto", "dispositivos"];
 const STORE_HISTORY = 10;                // versiones recientes que se conservan siempre
 const STORE_HISTORY_DAYS = 30;           // y, además, la última de cada día durante este tiempo
 
@@ -1244,6 +1390,7 @@ async function handleMiembros(request, env, url) {
   // deja de valer, y quien invitó tampoco puede entrar en su espacio.
   if (url.pathname === "/miembros/renovar" && request.method === "POST") {
     if (yo.rol !== "miembro") return json({ error: "Solo para personas invitadas." }, 400);
+    if (yo.disp) return json({ error: "Hace falta la contraseña de la invitación." }, 403);
     const token = b64urlBuf(crypto.getRandomValues(new Uint8Array(32)));
     await db.prepare("UPDATE miembros SET token_hash = ?, usado = ? WHERE id = ?").bind(await hashToken(token), Date.now(), yo.id).run();
     return json({ token });
@@ -1317,6 +1464,8 @@ async function handleMiembros(request, env, url) {
       db.prepare("DELETE FROM inbox_log WHERE k = ?").bind(k),
       db.prepare("DELETE FROM precios_seguir WHERE k = ?").bind(k),
     ]);
+    // Sus dispositivos quedan retirados: al abrir la app, borran lo que tengan de ella.
+    try { await accesosInit(db); await db.prepare("UPDATE accesos SET revocado = 1, llave = NULL WHERE k = ?").bind(k).run(); } catch { /* sigue */ }
     return json({ ok: true });
   }
   return json({ error: "método no permitido" }, 405);
@@ -1420,7 +1569,7 @@ export default {
     if (hora >= 20 || hora < 8) ctx.waitUntil(refreshPrecios(env).catch(() => {}));
   },
   async fetch(request, env) {
-    return conCabeceras(await servidor.fetch(request, env));
+    return conCabeceras(await servidor.fetch(request, env), motivos.get(request));
   },
 };
 
@@ -1435,10 +1584,12 @@ const CABECERAS_SEGURIDAD = {
   "Strict-Transport-Security": "max-age=31536000",
   "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
 };
-function conCabeceras(resp) {
+function conCabeceras(resp, motivo) {
   // Response.redirect devuelve cabeceras inmutables: se copia la respuesta para poder tocarlas.
   const r = new Response(resp.body, resp);
   for (const [k, v] of Object.entries(CABECERAS_SEGURIDAD)) if (!r.headers.has(k)) r.headers.set(k, v);
+  // Una llave de dispositivo retirada o caducada: la app lo lee para saber qué hacer.
+  if (motivo) { r.headers.set("X-Finz-Acceso", motivo); r.headers.set("Access-Control-Expose-Headers", "X-Finz-Acceso"); }
   return r;
 }
 
@@ -1458,6 +1609,10 @@ const servidor = {
     if (url.pathname === "/miembros" || url.pathname === "/miembros/renovar" || url.pathname === "/miembros/yo" || url.pathname === "/miembros/ia-modelo") {
       try { return await handleMiembros(request, env, url); }
       catch (e) { return new Response(JSON.stringify({ error: "Error en personas: " + (e && e.message ? e.message : e) }), { status: 500, headers: { ...corsFor(request, env, "GET, POST, DELETE, OPTIONS"), "Content-Type": "application/json" } }); }
+    }
+    if (url.pathname === "/accesos" || url.pathname === "/dispositivos/alta" || url.pathname === "/dispositivos/llave") {
+      try { return await handleAccesos(request, env, url); }
+      catch (e) { return new Response(JSON.stringify({ error: "Error en accesos: " + (e && e.message ? e.message : e) }), { status: 500, headers: { ...corsFor(request, env, "GET, POST, DELETE, OPTIONS"), "Content-Type": "application/json" } }); }
     }
     if (url.pathname.startsWith("/inversiones/")) {
       try { return await handleInversiones(request, env, url); }
