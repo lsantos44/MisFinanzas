@@ -1324,6 +1324,7 @@ async function refreshPrecios(env, { intradia = false } = {}) {
 const QF_BASE = "https://www.quefondos.com";
 const QF_MAX_PETICIONES = 9;
 const QF_SIN_RESULTADO = "sin resultado claro en quefondos";
+const QF_DESDE = Date.parse("2026-12-22T16:30:00Z"); // lo anotado antes, con la versión anterior, se vuelve a probar
 const QF_CABECERAS = { "User-Agent": "Mozilla/5.0 (compatible; MisFinanzas/1.0)", "Accept": "text/html" };
 const esPlanDePensiones = (nombre, tipo) => tipo === "MUTUALFUND" && /\bP\.?P\.?$/i.test(String(nombre || "").trim());
 const sinPP = (nombre) => String(nombre || "").trim().replace(/[\s,]*\bP\.?P\.?$/i, "");
@@ -1378,12 +1379,19 @@ async function completarConQuefondos(db, planes, presupuesto = QF_MAX_PETICIONES
       let fila = await db.prepare("SELECT dgs, error, actualizado FROM precios_qf WHERE simbolo = ?").bind(f.simbolo).first();
       // Sin código: se busca. Si la búsqueda no da un resultado claro, se vuelve a probar a la
       // semana; si falló la conexión, en la siguiente pasada (con una hora de margen).
-      const espera = fila && fila.error === QF_SIN_RESULTADO ? 7 * 86400000 : 3600000;
+      const espera = fila && fila.error === QF_SIN_RESULTADO && (fila.actualizado || 0) > QF_DESDE ? 7 * 86400000 : 3600000;
       if (!fila || (!fila.dgs && Date.now() - (fila.actualizado || 0) > espera)) {
         usadas++;
         const q = sinPP(f.nombre).normalize("NFD").replace(/[\u0300-\u036f]/g, "");
         let dgs = null, error = null;
-        try { dgs = quefondosCodigo(await qfPagina(`/es/planes/buscador/resumen.html?nfondoSpell=${encodeURIComponent(q)}`), f.nombre); if (!dgs) error = QF_SIN_RESULTADO; }
+        try {
+          const html = await qfPagina(`/es/planes/buscador/resumen.html?nfondoSpell=${encodeURIComponent(q)}`);
+          // Sin ningún plan en la página no es una búsqueda sin resultado claro: es otra página
+          // (un bloqueo, un aviso…). Se reintenta pronto.
+          if (!/\?isin=N\d{3,6}/i.test(html)) throw new Error("la página de búsqueda no trae planes");
+          dgs = quefondosCodigo(html, f.nombre);
+          if (!dgs) error = QF_SIN_RESULTADO;
+        }
         catch (e) { error = `buscando el código en quefondos: ${String((e && e.message) || e)}`.slice(0, 200); }
         await db.prepare("INSERT OR REPLACE INTO precios_qf (simbolo, dgs, error, actualizado) VALUES (?, ?, ?, ?)").bind(f.simbolo, dgs, error, Date.now()).run();
         fila = { dgs };

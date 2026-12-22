@@ -77,14 +77,21 @@ test("si la búsqueda del código falla por la conexión, se reintenta en la sig
   const env = { PROXY_TOKEN: DUENO, DB: d1() };
   await pide(env, "/inversiones/seguir", { method: "POST", body: { simbolos: ["0PPLAN.F"] } });
   const antes = globalThis.fetch;
+  // Primero un 403; luego una página que no es de resultados (un aviso): tampoco espera a la semana.
   globalThis.fetch = async (url) => (String(url).includes("quefondos.com") ? new Response("bloqueado", { status: 403 }) : antes(url));
   await (await pide(env, "/inversiones/actualizar", { method: "POST" })).json();
   let d = await (await pide(env, "/inversiones/precios")).json();
   assert.match(d.meta["0PPLAN.F"].extra.error, /buscando el código en quefondos: quefondos respondió 403/);
+  globalThis.fetch = async (url) => (String(url).includes("buscador") ? new Response("<p>Comprobando que no eres un robot</p>") : antes(url));
+  const ahora0 = Date.now;
+  Date.now = () => ahora0() + 2 * 3600000;
+  try { await (await pide(env, "/inversiones/actualizar", { method: "POST" })).json(); } finally { Date.now = ahora0; }
+  d = await (await pide(env, "/inversiones/precios")).json();
+  assert.match(d.meta["0PPLAN.F"].extra.error, /la página de búsqueda no trae planes/);
   globalThis.fetch = antes;
   // Una hora después, vuelve a buscar y ya funciona.
   const ahora = Date.now;
-  Date.now = () => ahora() + 2 * 3600000;
+  Date.now = () => ahora() + 4 * 3600000;
   try { await (await pide(env, "/inversiones/actualizar", { method: "POST" })).json(); } finally { Date.now = ahora; }
   d = await (await pide(env, "/inversiones/precios")).json();
   assert.equal(d.meta["0PPLAN.F"].extra.dgs, "N9999");
