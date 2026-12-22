@@ -1323,6 +1323,7 @@ async function refreshPrecios(env, { intradia = false } = {}) {
    público del plan: nada tuyo. */
 const QF_BASE = "https://www.quefondos.com";
 const QF_MAX_PETICIONES = 9;
+const QF_SIN_RESULTADO = "sin resultado claro en quefondos";
 const QF_CABECERAS = { "User-Agent": "Mozilla/5.0 (compatible; MisFinanzas/1.0)", "Accept": "text/html" };
 const esPlanDePensiones = (nombre, tipo) => tipo === "MUTUALFUND" && /\bP\.?P\.?$/i.test(String(nombre || "").trim());
 const sinPP = (nombre) => String(nombre || "").trim().replace(/[\s,]*\bP\.?P\.?$/i, "");
@@ -1374,13 +1375,17 @@ async function completarConQuefondos(db, planes, presupuesto = QF_MAX_PETICIONES
   for (const f of planes) {
     if (usadas >= presupuesto) break;
     try {
-      let fila = await db.prepare("SELECT dgs, actualizado FROM precios_qf WHERE simbolo = ?").bind(f.simbolo).first();
-      // Sin código: se busca, y si no se encuentra se vuelve a probar a la semana.
-      if (!fila || (!fila.dgs && Date.now() - (fila.actualizado || 0) > 7 * 86400000)) {
+      let fila = await db.prepare("SELECT dgs, error, actualizado FROM precios_qf WHERE simbolo = ?").bind(f.simbolo).first();
+      // Sin código: se busca. Si la búsqueda no da un resultado claro, se vuelve a probar a la
+      // semana; si falló la conexión, en la siguiente pasada (con una hora de margen).
+      const espera = fila && fila.error === QF_SIN_RESULTADO ? 7 * 86400000 : 3600000;
+      if (!fila || (!fila.dgs && Date.now() - (fila.actualizado || 0) > espera)) {
         usadas++;
         const q = sinPP(f.nombre).normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-        const dgs = quefondosCodigo(await qfPagina(`/es/planes/buscador/resumen.html?nfondoSpell=${encodeURIComponent(q)}`), f.nombre);
-        await db.prepare("INSERT OR REPLACE INTO precios_qf (simbolo, dgs, error, actualizado) VALUES (?, ?, ?, ?)").bind(f.simbolo, dgs, dgs ? null : "sin resultado claro en quefondos", Date.now()).run();
+        let dgs = null, error = null;
+        try { dgs = quefondosCodigo(await qfPagina(`/es/planes/buscador/resumen.html?nfondoSpell=${encodeURIComponent(q)}`), f.nombre); if (!dgs) error = QF_SIN_RESULTADO; }
+        catch (e) { error = `buscando el código en quefondos: ${String((e && e.message) || e)}`.slice(0, 200); }
+        await db.prepare("INSERT OR REPLACE INTO precios_qf (simbolo, dgs, error, actualizado) VALUES (?, ?, ?, ?)").bind(f.simbolo, dgs, error, Date.now()).run();
         fila = { dgs };
       }
       if (!fila.dgs) continue;
@@ -1647,6 +1652,12 @@ async function handleInversiones(request, env, url) {
     const simbolos = [...seg.map((x) => x.simbolo), ...simbolosDivisa(seg.map((x) => x.divisa))];
     const meta = {};
     for (const x of seg) meta[x.simbolo] = { divisa: x.divisa, nombre: x.nombre, actualizado: x.actualizado, error: x.error, tipo: x.tipo, mercado: x.mercado };
+    // Planes de pensiones: qué tal van las fuentes extra (quefondos y Finect), para poder verlo.
+    for (const x of seg) {
+      if (!esPlanDePensiones(x.nombre, x.tipo)) continue;
+      const q = await db.prepare("SELECT dgs, error, actualizado FROM precios_qf WHERE simbolo = ?").bind(x.simbolo).first();
+      meta[x.simbolo].extra = q ? { dgs: q.dgs, error: q.error, revisado: q.actualizado } : { pendiente: true };
+    }
     const series = {};
     if (simbolos.length) {
       const rs = await db.prepare(`SELECT simbolo, fecha, cierre FROM precios WHERE fecha >= ? AND simbolo IN (${simbolos.map(() => "?").join(",")}) ORDER BY fecha`).bind(desde, ...simbolos).all();
