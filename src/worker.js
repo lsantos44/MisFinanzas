@@ -1225,9 +1225,9 @@ async function handleAI(request, env) {
 /* ============================================================
    INVERSIONES: precios diarios de acciones y fondos
    ============================================================
-   Solo datos públicos (cotizaciones de cierre y valores liquidativos), de Yahoo Finance. Yahoo
-   solo ve qué símbolos pide este Worker, desde una dirección de Cloudflare: nunca quién eres ni
-   cuánto tienes. Las participaciones viven en la app, no aquí.
+   Solo datos públicos (cotizaciones de cierre y valores liquidativos), de Yahoo Finance y, para
+   los planes de pensiones, también de quefondos.com. Solo ven qué productos pide este Worker,
+   desde una dirección de Cloudflare: nunca quién eres ni cuánto tienes. Las participaciones viven en la app, no aquí.
    Las tablas son de precios (comunes) y de qué símbolos sigue cada clave. */
 const YAHOO_CABECERAS = { "User-Agent": "Mozilla/5.0 (compatible; MisFinanzas/1.0)", "Accept": "application/json" };
 const PRECIOS_MAX_POR_PASADA = 30; // margen bajo el límite de peticiones salientes por ejecución
@@ -1239,6 +1239,8 @@ async function preciosInit(db) {
   // Columnas añadidas después (tipo de instrumento y hora del último precio): si ya existen, el
   // ALTER falla y no pasa nada.
   for (const col of ["tipo TEXT", "mercado INTEGER"]) { try { await db.prepare(`ALTER TABLE precios_meta ADD COLUMN ${col}`).run(); } catch { /* ya está */ } }
+  // Planes de pensiones: su código DGS en quefondos (segunda fuente, ver más abajo).
+  await db.prepare("CREATE TABLE IF NOT EXISTS precios_qf (simbolo TEXT PRIMARY KEY, dgs TEXT, error TEXT, actualizado INTEGER)").run();
 }
 
 // Cierres diarios de un símbolo. range: "5d" para el día a día, "2y" al empezar a seguirlo.
@@ -1300,12 +1302,82 @@ async function refreshPrecios(env, { intradia = false } = {}) {
   if (!env.DB) return;
   const db = env.DB;
   await preciosInit(db);
-  const rs = await db.prepare("SELECT DISTINCT s.simbolo, m.actualizado, m.divisa, m.tipo FROM precios_seguir s LEFT JOIN precios_meta m ON m.simbolo = s.simbolo").all();
+  const rs = await db.prepare("SELECT DISTINCT s.simbolo, m.actualizado, m.divisa, m.tipo, m.nombre FROM precios_seguir s LEFT JOIN precios_meta m ON m.simbolo = s.simbolo").all();
   const filas = (rs.results || []).filter((f) => !intradia || f.tipo !== "MUTUALFUND");
   const divisas = simbolosDivisa(filas.map((f) => f.divisa));
   const todos = [...filas.map((f) => ({ simbolo: f.simbolo, actualizado: f.actualizado || 0 })), ...divisas.map((s) => ({ simbolo: s, actualizado: 0 }))];
   todos.sort((a, b) => a.actualizado - b.actualizado);
-  for (const f of todos.slice(0, PRECIOS_MAX_POR_PASADA)) await actualizarSimbolo(db, f.simbolo, "5d");
+  const planes = intradia ? [] : filas.filter((f) => esPlanDePensiones(f.nombre, f.tipo));
+  const reserva = Math.min(QF_MAX_PETICIONES, planes.length * 2);
+  for (const f of todos.slice(0, PRECIOS_MAX_POR_PASADA - reserva)) await actualizarSimbolo(db, f.simbolo, "5d");
+  if (planes.length) await completarConQuefondos(db, planes, reserva);
+}
+
+/* ---------- Planes de pensiones: segunda fuente ----------
+   Yahoo tiene el valor liquidativo de los planes españoles (los datos de Morningstar), pero a
+   veces con varios días de retraso. quefondos.com (VDOS) publica el último valor de cada plan en
+   su ficha pública, por su código DGS (N1234). Después de Yahoo, para cada plan se busca su código
+   (una vez, por el nombre) y se lee la ficha: si trae un día más reciente que el último que hay,
+   se añade. Nunca pisa un precio de Yahoo y descarta valores que no cuadran con el último
+   (más de un 15 % de diferencia: sería un error al leer la página). Solo se envía el nombre
+   público del plan: nada tuyo. */
+const QF_BASE = "https://www.quefondos.com";
+const QF_MAX_PETICIONES = 6;
+const QF_CABECERAS = { "User-Agent": "Mozilla/5.0 (compatible; MisFinanzas/1.0)", "Accept": "text/html" };
+const esPlanDePensiones = (nombre, tipo) => tipo === "MUTUALFUND" && /\bP\.?P\.?$/i.test(String(nombre || "").trim());
+const sinPP = (nombre) => String(nombre || "").trim().replace(/[\s,]*\bP\.?P\.?$/i, "");
+const textoPlano = (html) => String(html || "").replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ");
+
+// Del resultado de buscar por nombre: el código del plan que se llama igual (o el único que sale).
+function quefondosCodigo(html, nombre) {
+  const objetivo = palabras(sinPP(nombre)).join(" ");
+  const cands = new Map();
+  for (const m of String(html || "").matchAll(/ficha[^"']*\?isin=(N\d{3,6})["'][^>]*>([\s\S]*?)<\/a>/gi)) {
+    const n = palabras(sinPP(textoPlano(m[2]))).join(" ");
+    if (n && !cands.has(m[1])) cands.set(m[1], n);
+  }
+  for (const [codigo, n] of cands) if (n === objetivo) return codigo;
+  return cands.size === 1 ? [...cands.keys()][0] : null;
+}
+// De la ficha: «Valor liquidativo: 16,537514 EUR … Fecha: 16/12/2026».
+function quefondosUltimo(html) {
+  const m = textoPlano(html).match(/Valor liquidativo:\s*([\d.]+,\d+)\s*EUR[^]{0,200}?Fecha:\s*(\d{2})\/(\d{2})\/(\d{4})/);
+  if (!m) return null;
+  const valor = Number(m[1].replace(/\./g, "").replace(",", "."));
+  return valor > 0 ? { fecha: `${m[4]}-${m[3]}-${m[2]}`, valor } : null;
+}
+async function qfPagina(ruta) {
+  const r = await fetch(QF_BASE + ruta, { headers: QF_CABECERAS });
+  if (!r.ok) throw new Error(`quefondos respondió ${r.status}`);
+  return r.text();
+}
+async function completarConQuefondos(db, planes, presupuesto = QF_MAX_PETICIONES) {
+  let usadas = 0;
+  for (const f of planes) {
+    if (usadas >= presupuesto) break;
+    try {
+      let fila = await db.prepare("SELECT dgs, actualizado FROM precios_qf WHERE simbolo = ?").bind(f.simbolo).first();
+      // Sin código: se busca, y si no se encuentra se vuelve a probar a la semana.
+      if (!fila || (!fila.dgs && Date.now() - (fila.actualizado || 0) > 7 * 86400000)) {
+        usadas++;
+        const q = sinPP(f.nombre).normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+        const dgs = quefondosCodigo(await qfPagina(`/es/planes/buscador/resumen.html?nfondoSpell=${encodeURIComponent(q)}`), f.nombre);
+        await db.prepare("INSERT OR REPLACE INTO precios_qf (simbolo, dgs, error, actualizado) VALUES (?, ?, ?, ?)").bind(f.simbolo, dgs, dgs ? null : "sin resultado claro en quefondos", Date.now()).run();
+        fila = { dgs };
+      }
+      if (!fila.dgs || usadas >= presupuesto) continue;
+      usadas++;
+      const ult = quefondosUltimo(await qfPagina(`/es/planes/ficha/index.html?isin=${encodeURIComponent(fila.dgs)}`));
+      if (!ult) throw new Error("no se ha podido leer el valor liquidativo");
+      const ultimo = await db.prepare("SELECT fecha, cierre FROM precios WHERE simbolo = ? ORDER BY fecha DESC LIMIT 1").bind(f.simbolo).first();
+      if (ultimo && ult.fecha <= ultimo.fecha) continue;
+      if (ultimo && Math.abs(ult.valor / ultimo.cierre - 1) > 0.15) throw new Error(`valor de quefondos que no cuadra (${ult.valor} frente a ${ultimo.cierre})`);
+      await db.prepare("INSERT OR IGNORE INTO precios (simbolo, fecha, cierre) VALUES (?, ?, ?)").bind(f.simbolo, ult.fecha, ult.valor).run();
+      await db.prepare("UPDATE precios_qf SET error = NULL, actualizado = ? WHERE simbolo = ?").bind(Date.now(), f.simbolo).run();
+    } catch (e) {
+      await db.prepare("UPDATE precios_qf SET error = ?, actualizado = ? WHERE simbolo = ?").bind(String((e && e.message) || e).slice(0, 200), Date.now(), f.simbolo).run().catch(() => {});
+    }
+  }
 }
 
 async function yahooBuscar(q) {
@@ -1529,10 +1601,13 @@ async function handleInversiones(request, env, url) {
 
   // Forzar la actualización ahora (botón «Actualizar precios»).
   if (url.pathname === "/inversiones/actualizar" && request.method === "POST") {
-    const lista = ((await db.prepare("SELECT s.simbolo, m.divisa FROM precios_seguir s LEFT JOIN precios_meta m ON m.simbolo = s.simbolo WHERE s.k = ?").bind(k).all()).results || []);
+    const lista = ((await db.prepare("SELECT s.simbolo, m.divisa, m.tipo, m.nombre FROM precios_seguir s LEFT JOIN precios_meta m ON m.simbolo = s.simbolo WHERE s.k = ?").bind(k).all()).results || []);
     const todos = [...lista.map((x) => x.simbolo), ...simbolosDivisa(lista.map((x) => x.divisa))];
+    const planes = lista.filter((x) => esPlanDePensiones(x.nombre, x.tipo));
+    const reserva = Math.min(QF_MAX_PETICIONES, planes.length * 2);
     const estado = [];
-    for (const s of todos.slice(0, PRECIOS_MAX_POR_PASADA)) estado.push(await actualizarSimbolo(db, s, "5d"));
+    for (const s of todos.slice(0, PRECIOS_MAX_POR_PASADA - reserva)) estado.push(await actualizarSimbolo(db, s, "5d"));
+    if (planes.length) await completarConQuefondos(db, planes, reserva);
     return json({ ok: true, estado });
   }
 
