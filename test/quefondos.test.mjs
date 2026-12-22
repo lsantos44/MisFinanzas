@@ -57,6 +57,9 @@ test("un plan de pensiones se completa con el último valor de quefondos; un fon
   assert.ok(pedidas.some((u) => u.includes("nfondoSpell=Plan%20Inventado%20Global")));
   assert.ok(pedidas.some((u) => u.includes("isin=N9999")));
   assert.ok(!pedidas.some((u) => u.includes("isin=N9998")));
+  assert.equal(d.meta["0PPLAN.F"].extra.dgs, "N9999");
+  assert.equal(d.meta["0PPLAN.F"].extra.error, null);
+  assert.equal(d.meta["0PFONDO.F"].extra, undefined);
 
   // Un valor que no cuadra (lectura errónea) no entra; el código ya no se vuelve a buscar.
   // Y si la cabecera de Finect no coincide con sus datos, tampoco.
@@ -67,4 +70,22 @@ test("un plan de pensiones se completa con el último valor de quefondos; un fon
   d = await (await pide(env, "/inversiones/precios")).json();
   assert.deepEqual(d.series["0PPLAN.F"].at(-1), ["2026-12-16", 10.6375]);
   assert.ok(!pedidas.some((u) => u.includes("buscador")));
+  assert.match(d.meta["0PPLAN.F"].extra.error, /quefondos: valor que no cuadra.*Finect: no se ha podido leer/);
+});
+
+test("si la búsqueda del código falla por la conexión, se reintenta en la siguiente pasada (no a la semana)", async () => {
+  const env = { PROXY_TOKEN: DUENO, DB: d1() };
+  await pide(env, "/inversiones/seguir", { method: "POST", body: { simbolos: ["0PPLAN.F"] } });
+  const antes = globalThis.fetch;
+  globalThis.fetch = async (url) => (String(url).includes("quefondos.com") ? new Response("bloqueado", { status: 403 }) : antes(url));
+  await (await pide(env, "/inversiones/actualizar", { method: "POST" })).json();
+  let d = await (await pide(env, "/inversiones/precios")).json();
+  assert.match(d.meta["0PPLAN.F"].extra.error, /buscando el código en quefondos: quefondos respondió 403/);
+  globalThis.fetch = antes;
+  // Una hora después, vuelve a buscar y ya funciona.
+  const ahora = Date.now;
+  Date.now = () => ahora() + 2 * 3600000;
+  try { await (await pide(env, "/inversiones/actualizar", { method: "POST" })).json(); } finally { Date.now = ahora; }
+  d = await (await pide(env, "/inversiones/precios")).json();
+  assert.equal(d.meta["0PPLAN.F"].extra.dgs, "N9999");
 });
