@@ -1,4 +1,4 @@
-// Planes de pensiones: quefondos como segunda fuente del valor liquidativo (datos inventados).
+// Planes de pensiones: quefondos y Finect como fuentes extra del valor liquidativo (datos inventados).
 // Ejecutar: node --test   (Node 22+, usa node:sqlite como D1 de mentira)
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -28,6 +28,10 @@ const yahoo = (simbolo) => ({ chart: { result: [{
   timestamp: [ts("2026-12-10"), ts("2026-12-11"), ts("2026-12-14")],
   indicators: { quote: [{ close: [10, 10.2, 10.1] }] } }] } });
 let ficha = '<div>Última valoración <p>Valor liquidativo: <b>10,412345 EUR</b></p><p>Patrimonio (miles de euros): 1.234,5</p><p>Fecha: 15/12/2026</p></div>';
+// Finect: la cabecera y, en sus datos, primero el plan y luego uno parecido (que no se coge).
+let finect = '<div><span>10,64</span><span>€</span></span></div></div><span class="x">Datos a <time dateTime="2026-12-16T00:00:00.000Z">16/12/2026</time></span></div>'
+  + '<script>self.__next_f.push([1,"{\\"lastQuote\\":{\\"datetime\\":\\"2026-12-16T00:00:00.000Z\\",\\"price\\":10.6375,\\"change\\":0.2},'
+  + '\\"otro\\":{\\"lastQuote\\":{\\"datetime\\":\\"2026-12-17T00:00:00.000Z\\",\\"price\\":55.1}}}"])</script>';
 const pedidas = [];
 globalThis.fetch = async (url) => {
   const u = String(url);
@@ -35,6 +39,7 @@ globalThis.fetch = async (url) => {
   if (u.includes("finance.yahoo.com/v8/finance/chart/")) return Response.json(yahoo(decodeURIComponent(u.split("/chart/")[1].split("?")[0])));
   if (u.includes("quefondos.com/es/planes/buscador/resumen.html")) return new Response('<table><tr><td><a href="/es/planes/ficha/index.html?isin=N9998">PLAN INVENTADO GLOBAL MIXTO</a></td></tr><tr><td><a href="/es/planes/ficha/index.html?isin=N9999">PLAN INVENTADO GLOBAL</a></td></tr></table>');
   if (u.includes("quefondos.com/es/planes/ficha/index.html?isin=N9999")) return new Response(ficha);
+  if (u.includes("finect.com/planes-pensiones/N9999-")) return new Response(finect);
   return new Response("no", { status: 404 });
 };
 
@@ -45,7 +50,8 @@ test("un plan de pensiones se completa con el último valor de quefondos; un fon
   await worker.scheduled({ cron: "0 21 * * *", scheduledTime: Date.parse("2026-12-16T21:00:00Z") }, env, { waitUntil: () => {} });
   await new Promise((r) => setTimeout(r, 50));
   let d = await (await pide(env, "/inversiones/precios")).json();
-  assert.deepEqual(d.series["0PPLAN.F"].at(-1), ["2026-12-15", 10.412345]);
+  // quefondos trae el martes 15 y Finect, un día por delante, el miércoles 16.
+  assert.deepEqual(d.series["0PPLAN.F"].slice(-2), [["2026-12-15", 10.412345], ["2026-12-16", 10.6375]]);
   assert.deepEqual(d.series["0PFONDO.F"].at(-1), ["2026-12-14", 10.1]);
   // Busca por el nombre sin «PP» y elige el que se llama igual, no el parecido.
   assert.ok(pedidas.some((u) => u.includes("nfondoSpell=Plan%20Inventado%20Global")));
@@ -53,10 +59,12 @@ test("un plan de pensiones se completa con el último valor de quefondos; un fon
   assert.ok(!pedidas.some((u) => u.includes("isin=N9998")));
 
   // Un valor que no cuadra (lectura errónea) no entra; el código ya no se vuelve a buscar.
-  ficha = ficha.replace("10,412345", "99,000000").replace("15/12/2026", "16/12/2026");
+  // Y si la cabecera de Finect no coincide con sus datos, tampoco.
+  ficha = ficha.replace("10,412345", "99,000000").replace("15/12/2026", "17/12/2026");
+  finect = finect.replace("10,64", "10,99").replace(/2026-12-16/g, "2026-12-17").replace("16/12/2026", "17/12/2026");
   pedidas.length = 0;
   await (await pide(env, "/inversiones/actualizar", { method: "POST" })).json();
   d = await (await pide(env, "/inversiones/precios")).json();
-  assert.deepEqual(d.series["0PPLAN.F"].at(-1), ["2026-12-15", 10.412345]);
+  assert.deepEqual(d.series["0PPLAN.F"].at(-1), ["2026-12-16", 10.6375]);
   assert.ok(!pedidas.some((u) => u.includes("buscador")));
 });

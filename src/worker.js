@@ -1308,21 +1308,21 @@ async function refreshPrecios(env, { intradia = false } = {}) {
   const todos = [...filas.map((f) => ({ simbolo: f.simbolo, actualizado: f.actualizado || 0 })), ...divisas.map((s) => ({ simbolo: s, actualizado: 0 }))];
   todos.sort((a, b) => a.actualizado - b.actualizado);
   const planes = intradia ? [] : filas.filter((f) => esPlanDePensiones(f.nombre, f.tipo));
-  const reserva = Math.min(QF_MAX_PETICIONES, planes.length * 2);
+  const reserva = Math.min(QF_MAX_PETICIONES, planes.length * 3);
   for (const f of todos.slice(0, PRECIOS_MAX_POR_PASADA - reserva)) await actualizarSimbolo(db, f.simbolo, "5d");
   if (planes.length) await completarConQuefondos(db, planes, reserva);
 }
 
 /* ---------- Planes de pensiones: segunda fuente ----------
    Yahoo tiene el valor liquidativo de los planes españoles (los datos de Morningstar), pero a
-   veces con varios días de retraso. quefondos.com (VDOS) publica el último valor de cada plan en
-   su ficha pública, por su código DGS (N1234). Después de Yahoo, para cada plan se busca su código
-   (una vez, por el nombre) y se lee la ficha: si trae un día más reciente que el último que hay,
-   se añade. Nunca pisa un precio de Yahoo y descarta valores que no cuadran con el último
+   veces con varios días de retraso. quefondos.com (VDOS) y Finect publican el último valor de
+   cada plan en su ficha pública, por su código DGS (N1234), y suelen ir uno o dos días por
+   delante. Después de Yahoo, para cada plan se busca su código en quefondos (una vez, por el
+   nombre) y se leen las dos fichas: cada una añade su día si es más reciente que el último. Nunca pisa un precio de Yahoo y descarta valores que no cuadran con el último
    (más de un 15 % de diferencia: sería un error al leer la página). Solo se envía el nombre
    público del plan: nada tuyo. */
 const QF_BASE = "https://www.quefondos.com";
-const QF_MAX_PETICIONES = 6;
+const QF_MAX_PETICIONES = 9;
 const QF_CABECERAS = { "User-Agent": "Mozilla/5.0 (compatible; MisFinanzas/1.0)", "Accept": "text/html" };
 const esPlanDePensiones = (nombre, tipo) => tipo === "MUTUALFUND" && /\bP\.?P\.?$/i.test(String(nombre || "").trim());
 const sinPP = (nombre) => String(nombre || "").trim().replace(/[\s,]*\bP\.?P\.?$/i, "");
@@ -1346,6 +1346,24 @@ function quefondosUltimo(html) {
   const valor = Number(m[1].replace(/\./g, "").replace(",", "."));
   return valor > 0 ? { fecha: `${m[4]}-${m[3]}-${m[2]}`, valor } : null;
 }
+// De la ficha de Finect (datos de Morningstar): el último valor del plan de la página. Se toma
+// el primer «lastQuote» (los siguientes son de planes parecidos) y solo si coincide con el que
+// enseña la cabecera («17,11 € · Datos a 17/12/2026»).
+function finectUltimo(html) {
+  const t = String(html || "");
+  const q = t.match(/\\?"lastQuote\\?":\{\\?"datetime\\?":\\?"(\d{4}-\d{2}-\d{2})T[^"\\]*\\?",\\?"price\\?":([\d.]+)/);
+  const c = t.match(/>(\d+(?:\.\d{3})*,\d{2})<\/span><span>€<\/span>[\s\S]{0,300}?Datos a <time dateTime="(\d{4}-\d{2}-\d{2})/);
+  if (!q || !c) return null;
+  const valor = Number(q[2]);
+  const cabecera = Number(c[1].replace(/\./g, "").replace(",", "."));
+  if (!(valor > 0) || q[1] !== c[2] || Math.abs(valor - cabecera) > 0.006) return null;
+  return { fecha: q[1], valor };
+}
+async function finectPagina(ruta) {
+  const r = await fetch("https://www.finect.com" + ruta, { headers: QF_CABECERAS });
+  if (!r.ok) throw new Error(`Finect respondió ${r.status}`);
+  return r.text();
+}
 async function qfPagina(ruta) {
   const r = await fetch(QF_BASE + ruta, { headers: QF_CABECERAS });
   if (!r.ok) throw new Error(`quefondos respondió ${r.status}`);
@@ -1365,15 +1383,26 @@ async function completarConQuefondos(db, planes, presupuesto = QF_MAX_PETICIONES
         await db.prepare("INSERT OR REPLACE INTO precios_qf (simbolo, dgs, error, actualizado) VALUES (?, ?, ?, ?)").bind(f.simbolo, dgs, dgs ? null : "sin resultado claro en quefondos", Date.now()).run();
         fila = { dgs };
       }
-      if (!fila.dgs || usadas >= presupuesto) continue;
-      usadas++;
-      const ult = quefondosUltimo(await qfPagina(`/es/planes/ficha/index.html?isin=${encodeURIComponent(fila.dgs)}`));
-      if (!ult) throw new Error("no se ha podido leer el valor liquidativo");
-      const ultimo = await db.prepare("SELECT fecha, cierre FROM precios WHERE simbolo = ? ORDER BY fecha DESC LIMIT 1").bind(f.simbolo).first();
-      if (ultimo && ult.fecha <= ultimo.fecha) continue;
-      if (ultimo && Math.abs(ult.valor / ultimo.cierre - 1) > 0.15) throw new Error(`valor de quefondos que no cuadra (${ult.valor} frente a ${ultimo.cierre})`);
-      await db.prepare("INSERT OR IGNORE INTO precios (simbolo, fecha, cierre) VALUES (?, ?, ?)").bind(f.simbolo, ult.fecha, ult.valor).run();
-      await db.prepare("UPDATE precios_qf SET error = NULL, actualizado = ? WHERE simbolo = ?").bind(Date.now(), f.simbolo).run();
+      if (!fila.dgs) continue;
+      // Las dos fichas (quefondos y Finect): cada una añade su día si es más reciente.
+      const errores = [];
+      const fuentes = [
+        ["quefondos", () => qfPagina(`/es/planes/ficha/index.html?isin=${encodeURIComponent(fila.dgs)}`), quefondosUltimo],
+        ["Finect", () => finectPagina(`/planes-pensiones/${encodeURIComponent(fila.dgs)}-plan`), finectUltimo],
+      ];
+      for (const [nombre, pedir, leer] of fuentes) {
+        if (usadas >= presupuesto) break;
+        usadas++;
+        try {
+          const ult = leer(await pedir());
+          if (!ult) throw new Error("no se ha podido leer el valor liquidativo");
+          const ultimo = await db.prepare("SELECT fecha, cierre FROM precios WHERE simbolo = ? ORDER BY fecha DESC LIMIT 1").bind(f.simbolo).first();
+          if (ultimo && ult.fecha <= ultimo.fecha) continue;
+          if (ultimo && Math.abs(ult.valor / ultimo.cierre - 1) > 0.15) throw new Error(`valor que no cuadra (${ult.valor} frente a ${ultimo.cierre})`);
+          await db.prepare("INSERT OR IGNORE INTO precios (simbolo, fecha, cierre) VALUES (?, ?, ?)").bind(f.simbolo, ult.fecha, ult.valor).run();
+        } catch (e) { errores.push(`${nombre}: ${String((e && e.message) || e)}`); }
+      }
+      await db.prepare("UPDATE precios_qf SET error = ?, actualizado = ? WHERE simbolo = ?").bind(errores.length ? errores.join(" · ").slice(0, 200) : null, Date.now(), f.simbolo).run();
     } catch (e) {
       await db.prepare("UPDATE precios_qf SET error = ?, actualizado = ? WHERE simbolo = ?").bind(String((e && e.message) || e).slice(0, 200), Date.now(), f.simbolo).run().catch(() => {});
     }
@@ -1604,7 +1633,7 @@ async function handleInversiones(request, env, url) {
     const lista = ((await db.prepare("SELECT s.simbolo, m.divisa, m.tipo, m.nombre FROM precios_seguir s LEFT JOIN precios_meta m ON m.simbolo = s.simbolo WHERE s.k = ?").bind(k).all()).results || []);
     const todos = [...lista.map((x) => x.simbolo), ...simbolosDivisa(lista.map((x) => x.divisa))];
     const planes = lista.filter((x) => esPlanDePensiones(x.nombre, x.tipo));
-    const reserva = Math.min(QF_MAX_PETICIONES, planes.length * 2);
+    const reserva = Math.min(QF_MAX_PETICIONES, planes.length * 3);
     const estado = [];
     for (const s of todos.slice(0, PRECIOS_MAX_POR_PASADA - reserva)) estado.push(await actualizarSimbolo(db, s, "5d"));
     if (planes.length) await completarConQuefondos(db, planes, reserva);
